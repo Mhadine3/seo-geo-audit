@@ -1,0 +1,51 @@
+/* ============================================================
+   MH — Tokens d'identité visuelle
+   Projet : Analyse concurrentielle e-commerce
+   Charte personnelle finale de Mouad HADINE (décidée le 2026-12-24)
+   « Graphite & Bleu Pétrole » — ne pas modifier les valeurs.
+   ============================================================ */
+
+:root {
+  /* --- Couleurs de base --- */
+  --mh-primaire: #0F4C5C;        /* Pétrole sombre : titres, en-têtes, logo, série principale */
+  --mh-secondaire: #4B5563;      /* Graphite moyen : sous-titres, axes, libellés, comparaison */
+  --mh-accent: #991B1B;          /* Vermillon brique : alertes, écarts négatifs — dose minimale */
+  --mh-fond: #FCFCFD;            /* Blanc cassé : fonds de page et de cartes */
+  --mh-texte: #0B0F17;           /* Noir atténué : corps de texte */
+  --mh-filet: #E5E7EB;           /* Gris fin : bordures et lignes de tableau */
+
+  /* --- Teintes dérivées --- */
+  --mh-petrole-pale: #E7F0F2;    /* Fond d'en-tête de tableau, ligne mise en avant */
+  --mh-vermillon-pale: #F7E8E8;  /* Fond des pastilles et lignes d'alerte */
+  --mh-gris-pale: #EEF1F3;       /* Fond des pastilles neutres / référence */
+
+  /* --- Typographie --- */
+  --mh-font-texte: "Inter", ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+  --mh-font-nombres: "JetBrains Mono", ui-monospace, "SF Mono", Menlo, monospace;
+
+  /* --- Échelle typographique --- */
+  --mh-taille-titre: 28px;
+  --mh-taille-sous-titre: 18px;
+  --mh-taille-corps: 14px;
+  --mh-taille-petite: 12px;
+  --mh-taille-entete-tableau: 11px;
+
+  /* --- Espacements --- */
+  --mh-espace-xs: 4px;
+  --mh-espace-s: 8px;
+  --mh-espace-m: 16px;
+  --mh-espace-l: 24px;
+  --mh-espace-xl: 40px;
+
+  /* --- Formes --- */
+  --mh-rayon-carte: 12px;
+  --mh-rayon-pastille: 999px;
+  --mh-ombre-carte: 0 1px 3px rgba(15, 76, 92, 0.08);
+  --mh-bordure-carte: 1px solid var(--mh-filet);
+}
+
+/* Chiffres tabulaires : à appliquer à toute colonne numérique */
+.mh-nombres {
+  font-family: var(--mh-font-nombres);
+  font-variant-numeric: tabular-nums lining-nums;
+}
