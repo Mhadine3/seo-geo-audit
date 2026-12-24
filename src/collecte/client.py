@@ -1,0 +1,167 @@
+"""Client HTTP poli : cadence lente et robots.txt vérifié avant chaque requête."""
+
+from __future__ import annotations
+
+import re
+import time
+from dataclasses import dataclass
+from urllib.parse import urljoin, urlsplit
+
+import requests
+
+from .robots import Robots
+
+AGENT = "seo-geo-audit"
+USER_AGENT = f"{AGENT}/0.1 (+https://github.com/Mhadine3/seo-geo-audit)"
+DELAI_DEFAUT = 2.0  # secondes entre deux requêtes
+TIMEOUT = 20
+TAILLE_MAX = 50 * 1024 * 1024  # limite du protocole sitemap
+REDIRECTIONS_MAX = 5
+TYPES_HTML = ("text/html", "application/xhtml+xml")
+ESSAIS_RESEAU = 2  # une coupure passagère ne doit pas faire perdre un site
+ATTENTE_MAX = 120  # au-delà, on n'attend pas un Retry-After
+
+
+ECHEC_LOCAL = "connexion refusée par le proxy local, le site n'a pas été contacté"
+
+
+class CollecteErreur(Exception):
+    """Ressource non récupérable (réseau, statut, taille, robots.txt)."""
+
+
+@dataclass(frozen=True)
+class Reponse:
+    """Réponse à un GET ; `corps` n'est rempli que pour une page HTML en 200."""
+
+    statut: int
+    type_contenu: str = ""
+    encodage: str | None = None  # charset déclaré dans l'en-tête, sinon None
+    redirection: str = ""
+    corps: bytes = b""
+
+
+def _lire_corps(reponse: requests.Response, url: str) -> bytes:
+    corps = bytearray()
+    try:
+        for bloc in reponse.iter_content(65536):
+            corps += bloc
+            if len(corps) > TAILLE_MAX:
+                raise CollecteErreur(f"{url} : réponse trop volumineuse")
+    except requests.RequestException as erreur:
+        raise CollecteErreur(f"{url} : {type(erreur).__name__}") from erreur
+    return bytes(corps)
+
+
+class ClientPoli:
+    def __init__(self, delai: float = DELAI_DEFAUT):
+        self.delai = delai
+        self._derniere: float | None = None
+        self._robots: dict[str, Robots] = {}
+        self._session = requests.Session()
+        self._session.headers["User-Agent"] = USER_AGENT
+
+    def _requete(self, methode: str, url: str) -> requests.Response:
+        """Une requête, sans suivre les redirections, en respectant la cadence."""
+        for essai in range(ESSAIS_RESEAU):
+            if self._derniere is not None:
+                time.sleep(max(0.0, self._derniere + self.delai - time.monotonic()))
+            try:
+                reponse = self._session.request(
+                    methode, url, timeout=TIMEOUT, allow_redirects=False, stream=True
+                )
+            except requests.exceptions.ProxyError as erreur:
+                # Refus du proxy de la machine qui collecte : le site n'y est pour rien.
+                raise CollecteErreur(f"{url} : {ECHEC_LOCAL}") from erreur
+            except (requests.ConnectionError, requests.Timeout) as erreur:
+                if essai + 1 < ESSAIS_RESEAU:
+                    continue
+                raise CollecteErreur(f"{url} : site injoignable ({type(erreur).__name__})") from erreur
+            except (requests.RequestException, ValueError) as erreur:
+                raise CollecteErreur(f"{url} : {type(erreur).__name__}") from erreur
+            finally:
+                self._derniere = time.monotonic()
+            # Le serveur demande de ralentir : on attend ce qu'il indique, une seule fois.
+            attente = reponse.headers.get("Retry-After", "")
+            if (
+                essai == 0
+                and reponse.status_code in (429, 503)
+                and attente.isdecimal()
+                and int(attente) <= ATTENTE_MAX
+            ):
+                reponse.close()
+                time.sleep(int(attente))
+                continue
+            break
+        return reponse
+
+    def _get(self, url: str, verifier_robots: bool) -> tuple[int, str, bytes]:
+        """GET en suivant les redirections ; robots.txt est revérifié à chaque étape."""
+        for _ in range(REDIRECTIONS_MAX + 1):
+            if verifier_robots:
+                self._exiger_autorisation(url)
+            with self._requete("GET", url) as reponse:
+                if reponse.is_redirect:
+                    url = urljoin(url, reponse.headers["Location"])
+                    continue
+                corps = _lire_corps(reponse, url) if reponse.status_code == 200 else b""
+                return reponse.status_code, url, corps
+        raise CollecteErreur(f"{url} : trop de redirections")
+
+    def robots(self, url: str) -> Robots:
+        """robots.txt de l'origine de `url` (lu une seule fois par origine)."""
+        parties = urlsplit(url)
+        origine = f"{parties.scheme}://{parties.netloc}"
+        if origine not in self._robots:
+            try:
+                statut, _, corps = self._get(f"{origine}/robots.txt", verifier_robots=False)
+                cause = f"HTTP {statut}"
+            except CollecteErreur as erreur:
+                statut, corps, cause = 0, b"", str(erreur).rpartition(" : ")[2]
+            if statut == 200:
+                robots = Robots(corps.decode("utf-8", errors="replace"), AGENT)
+            elif 400 <= statut < 500 and statut != 429:
+                robots = Robots("", AGENT)  # pas de robots.txt : aucune restriction
+            else:
+                robots = Robots.interdit_tout(cause)
+            self._robots[origine] = robots
+            if robots.crawl_delay:
+                self.delai = max(self.delai, robots.crawl_delay)
+        return self._robots[origine]
+
+    def _exiger_autorisation(self, url: str) -> None:
+        robots = self.robots(url)
+        if not robots.autorise(url):
+            raise CollecteErreur(f"{url} : {robots.motif_refus}")
+
+    def telecharger(self, url: str) -> tuple[str, bytes]:
+        """Renvoie (URL finale, corps) ou lève CollecteErreur."""
+        statut, finale, corps = self._get(url, verifier_robots=True)
+        if statut != 200:
+            raise CollecteErreur(f"{url} : HTTP {statut}")
+        return finale, corps
+
+    def page(self, url: str) -> Reponse:
+        """GET d'une page, sans suivre les redirections (l'appelant décide de la suite)."""
+        self._exiger_autorisation(url)
+        with self._requete("GET", url) as reponse:
+            type_contenu, _, parametres = reponse.headers.get("Content-Type", "").partition(";")
+            charset = re.search(r"charset=[\"']?([\w.:-]+)", parametres, re.IGNORECASE)
+            type_contenu = type_contenu.strip().lower()
+            lisible = reponse.status_code == 200 and type_contenu in TYPES_HTML
+            return Reponse(
+                statut=reponse.status_code,
+                type_contenu=type_contenu,
+                encodage=charset.group(1) if charset else None,
+                redirection=urljoin(url, reponse.headers["Location"]) if reponse.is_redirect else "",
+                corps=_lire_corps(reponse, url) if lisible else b"",
+            )
+
+    def statut(self, url: str) -> int:
+        """Statut HTTP de l'URL elle-même (une redirection reste 301/302), sans lire le corps."""
+        self._exiger_autorisation(url)
+        with self._requete("HEAD", url) as reponse:
+            code = reponse.status_code
+        if code in (405, 501):  # HEAD non pris en charge
+            with self._requete("GET", url) as reponse:
+                code = reponse.status_code
+        return code

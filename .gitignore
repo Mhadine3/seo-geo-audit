@@ -1,0 +1,26 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Environnements
+.venv/
+venv/
+env/
+.env
+
+# Notebooks, IDE, OS
+.ipynb_checkpoints/
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+
+# Données collectées : jamais versionnées
+data/*
+!data/.gitkeep

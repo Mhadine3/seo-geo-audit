@@ -1,0 +1,24 @@
+# Stopwords français. Les mots d'une lettre (l', d', à, y...) sont déjà ignorés par le découpage.
+# articles, déterminants
+le la les un une des du de au aux ce cet cette ces mon ma mes ton ta tes son sa ses
+notre nos votre vos leur leurs quel quelle quels quelles chaque plusieurs quelques quelque
+tout toute tous toutes aucun aucune autre autres même mêmes tel telle tels telles certains certaines
+# pronoms
+je tu il elle on nous vous ils elles me te se moi toi soi lui eux en
+celui celle ceux celles ceci cela ça qui que quoi dont où lequel laquelle lesquels lesquelles
+duquel auquel auxquels desquels rien
+# élisions (qu', jusqu', lorsqu', puisqu', quelqu', aujourd'hui)
+qu jusqu lorsqu puisqu quoiqu quelqu aujourd hui
+# prépositions, conjonctions
+dans par pour sur sous avec sans entre vers chez contre depuis pendant avant après dès
+jusque selon lors afin et ou mais donc or ni car si comme lorsque quand puisque quoique parce
+# adverbes
+ne pas plus moins très trop peu aussi ainsi alors encore déjà toujours jamais ici là bien
+puis ensuite enfin non oui comment pourquoi combien
+# être, avoir, et auxiliaires courants
+être suis es est sommes êtes sont étais était étions étiez étaient été étant
+sera serai seras serons serez seront serait seraient soit soient fut
+avoir ai as avons avez ont avais avait avions aviez avaient eu ayant
+aura aurai auras aurons aurez auront aurait auraient ait aient
+fait faire faites font peut peux peuvent pouvez pouvons pourrait
+doit doivent devez va vais vont

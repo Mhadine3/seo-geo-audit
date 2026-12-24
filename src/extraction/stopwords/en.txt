@@ -1,0 +1,19 @@
+# English stopwords. One-letter words (a, I) are already dropped by the tokenizer.
+# articles, determiners
+an the this that these those my your his her its our their each every some any all both
+either neither no other others another such own same few more most much many several
+# pronouns
+me we us you he him she it they them who whom whose which what
+myself yourself himself herself itself ourselves yourselves themselves mine yours hers ours theirs
+# prepositions, conjunctions
+of in on at by for with without about against between into through during before after above
+below to from up down out off over under within upon until while and or but nor so yet if
+because as than though although whether since per via
+# adverbs
+not only very too just also then there here now when where why how again further once
+ever never always still already
+# verbs
+am is are was were be been being have has had having do does did doing done
+will would shall should can could may might must cannot
+# contractions once split (don't, we're, they've...)
+don doesn didn isn aren wasn weren hasn haven hadn won wouldn shouldn couldn ll re ve let
