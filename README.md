@@ -18,4 +18,4 @@ Le pipeline est validé genre de site par genre de site : voir [matrice-couvertu
 
 En construction — décembre 2026. Projet personnel de Mouad Hadine ; il deviendra à terme un module de Flowshop Labs.
 
-Identité visuelle : charte MH « Graphite & Bleu Pétrole » — voir `identite/`.
+Identité visuelle : charte MH « Graphite & Bleu Pétrole » (conservée en interne).
