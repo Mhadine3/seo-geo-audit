@@ -13,6 +13,18 @@ htmlcov/
 venv/
 env/
 .env
+.env.*
+
+# Clés et secrets : jamais versionnés
+*.key
+*.pem
+*.p12
+*.pfx
+credentials*.json
+secrets*.json
+
+# Consignes locales de l'assistant de code : hors dépôt
+CLAUDE.md
 
 # Notebooks, IDE, OS
 .ipynb_checkpoints/
@@ -24,6 +36,3 @@ Thumbs.db
 # Données collectées : jamais versionnées
 data/*
 !data/.gitkeep
-
-# Consignes locales de l'assistant de code : hors dépôt
-CLAUDE.md
