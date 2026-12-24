@@ -12,7 +12,30 @@ Le pipeline est validé genre de site par genre de site : voir [matrice-couvertu
 
 - Pages publiques uniquement, `robots.txt` respecté, cadence de collecte limitée.
 - Signaux publiquement observables uniquement : le rapport ne contient aucune estimation de trafic ou de ventes des concurrents.
-- Deux modèles : un classifieur de type de page (produit / catégorie / éditorial / accueil — précision mesurée sur un split propre) et un clustering des archétypes concurrents (non supervisé, qualité évaluée par silhouette/cohérence, jamais par une « accuracy »).
+- Deux modèles : un classifieur de type de page (6 types, voir ci-dessous) et un clustering des archétypes concurrents (non supervisé, qualité évaluée par silhouette/cohérence, jamais par une « accuracy »).
+
+## Classifieur de type de page
+
+Six types, définis dans [`src/modeles/regles.py`](src/modeles/regles.py) : **produit**, **catégorie**, **éditorial**, **accueil**, **service**, **autre**. Une règle fixe décide quand elle s'applique (URL et compteurs de la page) ; sinon, un modèle TF-IDF + régression logistique classe la page d'après son texte seul. L'accueil est reconnu par son URL uniquement.
+
+Évaluation sur le lot de test du corpus public WCXB (Murrough Foley, CC-BY-4.0), contre les types annotés par les auteurs du corpus, sans domaine commun avec l'entraînement :
+
+- **Accuracy hors accueil : 388/480 (80,8 %)**. L'accueil est exclu de ce chiffre : il n'est pas annoté dans WCXB, la référence et la règle y sont toutes deux l'URL racine, donc justes par construction.
+- Le corpus WCXB est quasi uniquement en anglais : **les performances sur des pages en français ne sont pas évaluées**.
+
+Le rapport complet (matrice de confusion, résultats par type) est écrit dans `data/evaluation_type_page.md` à chaque entraînement.
+
+## Installation et réentraînement du modèle
+
+Le corpus et le modèle ne sont **pas versionnés** : le dossier `data/` est ignoré par Git (seul `data/.gitkeep` est suivi). Après un clone, il faut les reconstruire :
+
+```bash
+pip install -r requirements.txt
+python -m src.modeles corpus      # télécharge WCXB (git requis) → data/corpus_wcxb.csv
+python -m src.modeles entrainer   # entraîne, évalue → data/modele_type_page.joblib, data/evaluation_type_page.md
+```
+
+La version du corpus est figée par son commit : le même corpus est reconstruit sur n'importe quelle machine. Le modèle enregistre la version de scikit-learn utilisée ; si elle change, `python -m src.modeles predire` refuse de le charger et il faut relancer `entrainer`.
 
 ## État
 
