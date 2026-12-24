@@ -24,3 +24,6 @@ Thumbs.db
 # Données collectées : jamais versionnées
 data/*
 !data/.gitkeep
+
+# Consignes locales de l'assistant de code : hors dépôt
+CLAUDE.md
