@@ -1,4 +1,8 @@
-"""Découverte des URLs d'un site : sitemaps + liens de la page de départ."""
+"""Découverte des URLs d'un site : le sitemap s'il existe, sinon les liens de la page de départ.
+
+La page de départ, lue ici, est gardée (`Decouverte.depart_html`) : le passage unique en extrait
+le contenu sans la redemander.
+"""
 
 from __future__ import annotations
 
@@ -30,6 +34,9 @@ class Decouverte:
     interdites: int = 0  # URLs trouvées mais exclues par robots.txt
     sitemaps_lus: int = 0
     avertissements: list[str] = field(default_factory=list)
+    source: str = ""  # « sitemap » ou « liens de la page de départ »
+    depart: str = ""  # URL de départ après redirection
+    depart_html: bytes | None = None  # corps de la page de départ, déjà téléchargé
 
 
 def normaliser(url: str) -> str | None:
@@ -101,13 +108,16 @@ def decouvrir(
     if depart is None:
         raise ValueError(f"URL invalide : {url_depart}")
 
-    candidates: list[str] = []
+    liens: list[str] = []
     try:
         finale, html = client.telecharger(depart)
         depart = normaliser(finale) or depart
-        candidates += [depart, *lire_liens(html, finale)]
+        resultat.depart_html = html
+        liens = lire_liens(html, finale)
     except CollecteErreur as erreur:
         resultat.avertissements.append(f"page de départ non lue — {erreur}")
+    resultat.depart = depart
+    du_sitemap: list[str] = []
 
     declares = client.robots(depart).sitemaps
     a_lire = [urljoin(depart, s) for s in declares] or [urljoin(depart, SITEMAPS_USUELS[0])]
@@ -135,9 +145,14 @@ def decouvrir(
             resultat.avertissements.append(f"sitemap illisible — {adresse}")
             continue
         resultat.sitemaps_lus += 1
-        candidates += pages
+        du_sitemap += pages
         a_lire += enfants
 
+    # Un sitemap qui liste des pages du site suffit : les liens ne sont suivis qu'à défaut.
+    if any(normaliser(u) and meme_site(normaliser(u), depart) for u in du_sitemap):
+        candidates, resultat.source = [depart, *du_sitemap], "sitemap"
+    else:
+        candidates, resultat.source = [depart, *liens], "liens de la page de départ"
     vues: set[str] = set()
     for candidate in candidates:
         url = normaliser(candidate)

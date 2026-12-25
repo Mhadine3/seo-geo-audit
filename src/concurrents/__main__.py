@@ -22,10 +22,9 @@ from collections import Counter
 from pathlib import Path
 from statistics import median
 
-from ..collecte import pages as etape_2
-from ..collecte.__main__ import _positif
 from ..collecte.client import DELAI_DEFAUT, ECHEC_LOCAL, ClientPoli
-from ..collecte.decouverte import decouvrir, sections
+from ..collecte.decouverte import sections
+from ..collecte.pages import AIDE_DELAI, _positif, delai_valide, ecrire_contenu, passage_unique
 from ..extraction import __main__ as etape_3
 from ..modeles import __main__ as etape_4
 from .plateformes import charger, famille
@@ -103,23 +102,25 @@ def mots_median(contenu: Path) -> str:
 def analyser_site(
     url: str, nom: str, dossier: Path, options: argparse.Namespace
 ) -> dict[str, str | int]:
-    """Étapes 1 à 4 sur un site. Renvoie les effectifs et une remarque pour le bilan."""
-    decouverte = decouvrir(url, ClientPoli(options.delai), options.max_sitemaps)
+    """Étapes 1 à 4 sur un site. Renvoie les effectifs et une remarque pour le bilan.
+
+    Découverte et contenu en un seul passage : chaque page n'est visitée qu'une fois.
+    """
+    decouverte, lignes, _ = passage_unique(
+        url, ClientPoli(options.delai), options.max_pages, options.max_sitemaps
+    )
     if not decouverte.urls:
         remarque = " ; ".join(decouverte.avertissements)
         return {"statut": statut_echec(remarque), "remarque": remarque}
     dossier.mkdir(parents=True, exist_ok=True)
     par_section = sections(decouverte.urls)
+    statuts = {str(l["url"]): str(l["statut_http"]) for l in lignes}
     inventaire, contenu = dossier / f"inventaire_{nom}.csv", dossier / f"contenu_{nom}.csv"
     with inventaire.open("w", newline="", encoding="utf-8") as fichier:
         ecrivain = csv.writer(fichier)
         ecrivain.writerow(["url", "section", "statut_http"])
-        ecrivain.writerows([u, par_section[u], ""] for u in decouverte.urls)
-
-    etape_2.main([
-        "--inventaire", str(inventaire), "--sortie", str(contenu),
-        "--delai", str(options.delai), "--max-pages", str(options.max_pages),
-    ])
+        ecrivain.writerows([u, par_section[u], statuts.get(u, "")] for u in decouverte.urls)
+    ecrire_contenu(lignes, contenu)
     lignes = _lire(contenu)
     analysees = sum(ligne["mots"] != "" for ligne in lignes)
     remarques = list(decouverte.avertissements)
@@ -146,7 +147,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--resultats", type=Path, required=True)
     parser.add_argument("--dossier", type=Path, help="défaut : data/concurrents/<client>")
-    parser.add_argument("--delai", type=_positif(float), default=DELAI_DEFAUT)
+    parser.add_argument("--delai", type=delai_valide, default=DELAI_DEFAUT, help=AIDE_DELAI)
     parser.add_argument("--max-pages", type=_positif(int), default=20,
                         help="pages retenues par site (défaut : %(default)s)")
     parser.add_argument("--max-sitemaps", type=_positif(int), default=5,

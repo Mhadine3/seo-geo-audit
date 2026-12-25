@@ -15,6 +15,7 @@ import joblib
 import pandas as pd
 import sklearn
 
+from src.collecte import client as client_http
 from src.collecte.client import ECHEC_LOCAL, ClientPoli
 from src.collecte.decouverte import decouvrir
 from src.concurrents.__main__ import lire_resultats, main, statut_echec
@@ -54,6 +55,9 @@ class TestConcurrents(unittest.TestCase):
     def setUp(self):
         logging.disable(logging.CRITICAL)
         self.addCleanup(logging.disable, logging.NOTSET)
+        minimum = mock.patch.object(client_http, "DELAI_MIN", 0)  # serveurs locaux : pas d'attente
+        minimum.start()
+        self.addCleanup(minimum.stop)
         temporaire = tempfile.TemporaryDirectory()
         self.addCleanup(temporaire.cleanup)
         self.dossier = Path(temporaire.name)

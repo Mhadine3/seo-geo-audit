@@ -1,6 +1,11 @@
-"""CLI : python -m src.collecte.pages --inventaire data/inventaire_<site>.csv
+"""Contenu des pages : une visite par page, une ligne par page.
 
-Lit l'inventaire de l'étape 1, récupère chaque page et écrit une ligne par page.
+`passage_unique` (utilisé par `python -m src.collecte --url <site>`) découvre les URLs puis
+extrait le contenu de chaque page à sa première visite ; la page de départ, déjà lue pendant
+la découverte, n'est pas redemandée.
+
+CLI : python -m src.collecte.pages --inventaire data/inventaire_<site>.csv
+      reprend le contenu d'un inventaire existant (par exemple filtré sur une langue).
 """
 
 from __future__ import annotations
@@ -12,10 +17,10 @@ import sys
 from collections import Counter
 from pathlib import Path
 
-from .__main__ import _positif
+from . import client as _client
 from .client import DELAI_DEFAUT, REDIRECTIONS_MAX, TYPES_HTML, ClientPoli, CollecteErreur
 from .contenu import Page, analyser, blocs_gabarit, blocs_repetes, compteurs
-from .decouverte import meme_site, normaliser
+from .decouverte import Decouverte, decouvrir, meme_site, normaliser, sections
 
 COLONNES = [
     "url", "section", "statut_http", "erreur", "url_finale", "titre", "meta_description",
@@ -23,6 +28,26 @@ COLONNES = [
     "cta_nombre", "cta", "livraison", "retours", "offre_principale", "offres_meme_niveau",
     "offres_nombre", "texte",
 ]
+def _positif(type_nombre):
+    def convertir(texte: str):
+        valeur = type_nombre(texte)
+        if not 0 <= valeur < float("inf"):
+            raise argparse.ArgumentTypeError("doit être un nombre positif ou nul")
+        return valeur
+
+    return convertir
+
+
+def delai_valide(texte: str) -> float:
+    """Délai de politesse en secondes : jamais sous DELAI_MIN."""
+    valeur = _positif(float)(texte)
+    if valeur < _client.DELAI_MIN:
+        raise argparse.ArgumentTypeError(f"au moins {_client.DELAI_MIN:g} s entre deux requêtes")
+    return valeur
+
+
+AIDE_DELAI = ("secondes entre deux requêtes vers un même domaine (défaut et minimum : "
+              "%(default)s ; un Crawl-delay plus long dans robots.txt s'applique)")
 REFUS_MAX = 5  # refus ou pannes consécutifs avant de laisser le site tranquille
 
 journal = logging.getLogger("collecte.pages")
@@ -70,9 +95,15 @@ def recuperer(
 
 
 def collecter(
-    inventaire: list[dict[str, str]], client: ClientPoli
+    inventaire: list[dict[str, str]], client: ClientPoli,
+    deja_lues: dict[str, tuple[str, bytes]] | None = None,
 ) -> tuple[list[dict[str, str | int]], int]:
-    """Renvoie (lignes du CSV, nombre de blocs répétés retirés)."""
+    """Renvoie (lignes du CSV, nombre de blocs répétés retirés).
+
+    `deja_lues` : URL -> (URL finale, corps HTML) des pages déjà téléchargées, analysées sans
+    nouvelle requête.
+    """
+    deja_lues = deja_lues or {}
     lignes: list[dict[str, str | int]] = []
     pages: list[Page | None] = []
     refus = 0
@@ -83,6 +114,9 @@ def collecter(
         page, finale = None, ""
         if interrompu:
             statut, erreur = connu, interrompu
+        elif url in deja_lues:
+            finale, corps = deja_lues[url]
+            statut, erreur, page = "200", "", analyser(corps)
         elif _deja_ecartee(connu):
             statut, erreur = connu, f"HTTP {connu} (étape 1)"
         else:
@@ -118,6 +152,47 @@ def collecter(
     return lignes, len(repetes)
 
 
+def passage_unique(
+    url: str, client: ClientPoli, max_pages: int | None = None, max_sitemaps: int | None = None
+) -> tuple[Decouverte, list[dict[str, str | int]], int]:
+    """Découverte puis contenu, chaque page visitée une seule fois.
+
+    Renvoie (découverte, lignes du CSV de contenu, nombre de blocs répétés retirés). Les
+    lignes portent le statut HTTP constaté : l'inventaire s'en déduit, sans requête de
+    vérification à part.
+    """
+    decouverte = decouvrir(url, client, max_sitemaps)
+    par_section = sections(decouverte.urls)
+    inventaire = [{"url": u, "section": par_section[u], "statut_http": ""} for u in decouverte.urls]
+    if max_pages is not None:
+        inventaire = inventaire[:max_pages]
+    deja_lues = {}
+    if decouverte.depart_html is not None:
+        deja_lues[decouverte.depart] = (decouverte.depart, decouverte.depart_html)
+    lignes, nb_repetes = collecter(inventaire, client, deja_lues) if inventaire else ([], 0)
+    return decouverte, lignes, nb_repetes
+
+
+def ecrire_contenu(lignes: list[dict[str, str | int]], sortie: Path) -> None:
+    sortie.parent.mkdir(parents=True, exist_ok=True)
+    with sortie.open("w", newline="", encoding="utf-8") as fichier:
+        ecrivain = csv.DictWriter(fichier, COLONNES)
+        ecrivain.writeheader()
+        ecrivain.writerows(lignes)
+
+
+def resumer(lignes: list[dict[str, str | int]], nb_repetes: int) -> int:
+    """Affiche le bilan ; renvoie le nombre de pages analysées."""
+    analysees = [ligne for ligne in lignes if "mots" in ligne]
+    print(f"Pages analysées : {len(analysees)} / {len(lignes)}")
+    for motif, nombre in Counter(
+        str(l["erreur"]).split(" : ")[0] for l in lignes if l["erreur"]
+    ).most_common():
+        print(f"  {nombre:>6}  {motif}")
+    print(f"Blocs répétés retirés du texte : {nb_repetes}")
+    return len(analysees)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="python -m src.collecte.pages",
@@ -125,9 +200,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--inventaire", type=Path, required=True, help="CSV de l'étape 1")
     parser.add_argument(
-        "--delai", type=_positif(float), default=DELAI_DEFAUT,
-        help="secondes entre deux requêtes (défaut : %(default)s ; "
-        "un Crawl-delay plus long dans robots.txt l'emporte)",
+        "--delai", type=delai_valide, default=DELAI_DEFAUT, help=AIDE_DELAI,
     )
     parser.add_argument(
         "--max-pages", type=_positif(int), metavar="N", help="ne traite que les N premières pages"
@@ -156,19 +229,8 @@ def main(argv: list[str] | None = None) -> int:
 
     site = args.inventaire.stem.removeprefix("inventaire_")
     sortie = args.sortie or Path("data") / f"contenu_{site}.csv"
-    sortie.parent.mkdir(parents=True, exist_ok=True)
-    with sortie.open("w", newline="", encoding="utf-8") as fichier:
-        ecrivain = csv.DictWriter(fichier, COLONNES)
-        ecrivain.writeheader()
-        ecrivain.writerows(lignes)
-
-    analysees = [ligne for ligne in lignes if "mots" in ligne]
-    print(f"Pages analysées : {len(analysees)} / {len(lignes)}")
-    for motif, nombre in Counter(
-        str(l["erreur"]).split(" : ")[0] for l in lignes if l["erreur"]
-    ).most_common():
-        print(f"  {nombre:>6}  {motif}")
-    print(f"Blocs répétés retirés du texte : {nb_repetes}")
+    ecrire_contenu(lignes, sortie)
+    analysees = resumer(lignes, nb_repetes)
     print(f"Contenu écrit : {sortie}")
     return 0 if analysees else 1
 

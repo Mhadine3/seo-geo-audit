@@ -11,6 +11,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
 
+from src.collecte import client as client_http
 from src.collecte import pages as cli
 from src.collecte.contenu import analyser, blocs_gabarit, blocs_repetes, compteurs
 from src.collecte.signaux import ACHAT, APPEL_ACTION, AVIS, LIVRAISON, PRIX, RETOURS
@@ -126,6 +127,26 @@ class TestOffres(unittest.TestCase):
         )
         self.assertEqual((page.offre_principale, page.h1), (True, ["Menu", "Doudoune légère"]))
 
+    def test_encarts_associes_retires_du_texte_et_des_boutons(self):
+        suggestions = "".join(
+            _vignette(n, "3,00 €", "<button>Ajouter au panier</button>") for n in ["lait anesse", "lait chevre"]
+        )
+        resultat = compteurs(analyser(
+            '<main><div class="fiche"><h1>Savon argan</h1><p>5,00 €</p>'
+            '<button>Ajouter au panier</button></div>'
+            f'<section><h2>Vous aimerez aussi</h2><ul>{suggestions}</ul></section></main>'
+        ))
+        self.assertEqual(resultat["texte"], "Savon argan | 5,00 € | Ajouter au panier | Vous aimerez aussi")
+        self.assertEqual((resultat["cta_nombre"], resultat["cta"]), (1, "Ajouter au panier"))
+        self.assertEqual((resultat["offre_principale"], resultat["offres_nombre"]), ("oui", 3))
+
+    def test_grille_les_vignettes_restent_le_contenu(self):
+        tuiles = "".join(_vignette(n, "3,00 €", "<button>Acheter</button>") for n in ("argan", "coco"))
+        resultat = compteurs(analyser(f"<main><h1>Savons</h1><ul>{tuiles}</ul></main>"))
+        for nom in ("Argan", "Coco"):
+            self.assertIn(nom, resultat["texte"])
+        self.assertEqual(resultat["cta_nombre"], 2)
+
     def test_grille_plusieurs_offres_au_meme_niveau(self):
         tuiles = "".join(_vignette(n, "4.50 EUR", "<button>Acheter</button>") for n in "abc")
         page = analyser(f"<main><h1>Savons</h1><ul>{tuiles}</ul></main>")
@@ -171,7 +192,7 @@ class TestPiedEtNavigation(unittest.TestCase):
         ))
         self.assertEqual(resultat["texte"], "Programme | Aide au logement.")
 
-    def test_bandeau_repete_ignore_pour_les_signaux_pas_pour_le_texte(self):
+    def test_bandeau_repete_retire_du_texte_et_des_signaux(self):
         bandeau = "<div><p>Livraison gratuite dès 45 €</p><p>Retours gratuits sous 30 jours</p></div>"
         pages = [analyser(f"<h1>Savon {i}</h1>{bandeau}") for i in range(4)]
         pages += [analyser(f"<h1>Article {i}</h1><p>Texte</p>") for i in range(3)]
@@ -179,10 +200,23 @@ class TestPiedEtNavigation(unittest.TestCase):
         gabarit = blocs_gabarit(pages)
         self.assertEqual(gabarit, {"livraison gratuite dès 45 €", "retours gratuits sous 30 jours"})
         fiche = compteurs(pages[0], gabarit=gabarit)
-        self.assertIn("Livraison gratuite dès 45 €", fiche["texte"])
+        self.assertEqual(fiche["texte"], "Savon 0")
         self.assertEqual((fiche["livraison"], fiche["retours"]), ("non", "non"))
         self.assertEqual(compteurs(pages[-1], gabarit=gabarit)["livraison"], "oui")
         self.assertEqual(blocs_gabarit(pages[:4]), frozenset())  # trop peu de pages
+
+
+class TestBoutonAchat(unittest.TestCase):
+    def test_bouton_d_achat_garde_meme_present_sur_toutes_les_pages(self):
+        fiches = [
+            ("/savons/", analyser(f"<div>Nous contacter</div><h1>Savon {i}</h1><p>{i},00 €</p>"
+                                  "<a href='/contact'>Nous contacter</a><button>Ajouter au panier</button>"))
+            for i in range(6)
+        ]
+        repetes = blocs_repetes(fiches)
+        self.assertIn("ajouter au panier", repetes)  # répété : mais c'est le vrai bouton
+        resultat = compteurs(fiches[0][1], repetes)
+        self.assertEqual((resultat["cta_nombre"], resultat["cta"]), (1, "Ajouter au panier"))
 
 
 class TestRepetition(unittest.TestCase):
@@ -238,6 +272,9 @@ class TestCollectePages(unittest.TestCase):
         self.addCleanup(serveur.shutdown)
         threading.Thread(target=serveur.serve_forever, daemon=True).start()
         self.base = f"http://127.0.0.1:{serveur.server_port}"
+        minimum = mock.patch.object(client_http, "DELAI_MIN", 0)  # serveur local : pas d'attente
+        minimum.start()
+        self.addCleanup(minimum.stop)
         logging.disable(logging.CRITICAL)
         self.addCleanup(logging.disable, logging.NOTSET)
 

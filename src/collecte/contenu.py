@@ -21,9 +21,9 @@ from .signaux import (
 SEPARATEUR = " | "  # entre blocs de texte ou titres, dans une cellule du CSV
 PART_REPETITION = 0.8  # part des pages (moyenne des sections) à partir de laquelle on retire
 PAGES_MIN_REPETITION = 5  # en dessous, trop peu de pages pour parler de répétition
-# Signaux livraison, retours, avis : un bloc présent sur au moins cette part des pages du site
-# est un bandeau de gabarit (réassurance), pas une information propre à la page.
-PART_GABARIT_SIGNAUX = 0.5
+# Un bloc présent sur au moins cette part des pages du site, toutes sections confondues, est un
+# bandeau de gabarit (réassurance), pas une information propre à la page.
+PART_GABARIT = 0.5
 
 _MOT = re.compile(r"\d+(?:[.,]\d+)+|\w+(?:['’-]\w+)*")
 _INVISIBLES = ["title", "script", "style", "noscript", "template", "svg", "iframe", "head", "select"]
@@ -122,12 +122,13 @@ def _les_plus_internes(elements: list[Tag]) -> list[Tag]:
     return [e for e in uniques if not any(a is not e and e in a.descendants for a in uniques)]
 
 
-def _offres(soupe: BeautifulSoup) -> tuple[bool, int, int]:
-    """(offre principale, plus grand groupe d'offres au même niveau, nombre d'offres).
+def _offres(soupe: BeautifulSoup) -> tuple[Tag | None, list[Tag], int]:
+    """(bloc de l'offre principale ou None, vignettes, plus grand groupe au même niveau).
 
     Offre : nom + prix + accès à l'achat (bouton d'achat, ou lien vers la fiche dans une
     vignette). L'offre principale est le plus petit bloc qui contient une action d'achat et un
-    prix, et qui porte un des H1 de la page (le premier H1 peut être celui d'un menu mobile). Les autres offres sont des vignettes : plus petit bloc
+    prix, et qui porte un des H1 de la page (le premier H1 peut être celui d'un menu mobile).
+    Les autres offres sont des vignettes : plus petit bloc
     autour d'un prix (ou d'une action d'achat) qui contient aussi un nom. Deux vignettes sont
     au même niveau si elles ont la même balise, les mêmes classes et la même profondeur.
     """
@@ -153,7 +154,7 @@ def _offres(soupe: BeautifulSoup) -> tuple[bool, int, int]:
     groupes = Counter(
         (v.name, tuple(sorted(v.get("class") or [])), sum(1 for _ in v.parents)) for v in vignettes
     )
-    return principale is not None, max(groupes.values(), default=0), len(vignettes) + (principale is not None)
+    return principale, vignettes, max(groupes.values(), default=0)
 
 
 def _blocs(soupe: BeautifulSoup) -> list[str]:
@@ -217,14 +218,7 @@ def analyser(html: bytes | str, encodage: str | None = None) -> Page:
         if not e.find_parent(["main", "article", "section"]) and not e.find("h1")
     )
 
-    # 3. Boutons et liens d'action.
-    appels = []
-    for e in soupe.select(_ACTIONS):
-        libelle = _libelle(e)
-        if APPEL_ACTION.match(libelle) and len(_MOT.findall(libelle)) <= APPEL_ACTION_MOTS_MAX:
-            appels.append(libelle)
-
-    # 4. Code retiré du texte et compté à part. Il laisse une coupure : sans elle, les mots
+    # 3. Code retiré du texte et compté à part. Il laisse une coupure : sans elle, les mots
     # situés de part et d'autre formeraient un faux bigramme.
     mots_code = 0
     for e in soupe.find_all(_CODE):
@@ -233,8 +227,23 @@ def analyser(html: bytes | str, encodage: str | None = None) -> Page:
             e.insert_before(_COUPURE)
             e.decompose()
 
-    # 5. Offres produit, comptées hors code (« $20 » dans un <pre> n'est pas un prix).
-    offre_principale, offres_meme_niveau, offres_nombre = _offres(soupe)
+    # 4. Offres produit, comptées hors code (« $20 » dans un <pre> n'est pas un prix).
+    # Sur une fiche (offre principale), les autres offres sont des encarts de produits
+    # associés (« Vous aimerez aussi ») : retirés du texte et des boutons. Sur une grille,
+    # les vignettes sont le contenu de la page : gardées.
+    principale, vignettes, offres_meme_niveau = _offres(soupe)
+    offres_nombre = len(vignettes) + (principale is not None)
+    if principale is not None:
+        for vignette in vignettes:
+            vignette.insert_before(_COUPURE)
+        _retirer(vignettes)
+
+    # 5. Boutons et liens d'action.
+    appels = []
+    for e in soupe.select(_ACTIONS):
+        libelle = _libelle(e)
+        if APPEL_ACTION.match(libelle) and len(_MOT.findall(libelle)) <= APPEL_ACTION_MOTS_MAX:
+            appels.append(libelle)
 
     # 6. Texte découpé en blocs.
     for e in soupe.find_all(_FRONTIERES):
@@ -245,7 +254,7 @@ def analyser(html: bytes | str, encodage: str | None = None) -> Page:
             lien.insert_after(" ")  # deux liens collés dans le HTML sont deux mots
     return Page(
         titre_texte, meta_texte, h1, h2, _blocs(soupe), mots_code, appels,
-        prix_structure, avis_structures, offre_principale, offres_meme_niveau, offres_nombre,
+        prix_structure, avis_structures, principale is not None, offres_meme_niveau, offres_nombre,
     )
 
 
@@ -270,12 +279,12 @@ def blocs_repetes(pages: Iterable[tuple[str, Page]]) -> frozenset[str]:
     )
 
 
-def blocs_gabarit(pages: Iterable[Page], part: float = PART_GABARIT_SIGNAUX) -> frozenset[str]:
+def blocs_gabarit(pages: Iterable[Page], part: float = PART_GABARIT) -> frozenset[str]:
     """Blocs présents sur au moins `part` des pages du site, toutes sections confondues.
 
-    Ils restent dans le texte (un bloc commun aux fiches peut décrire l'offre), mais ne
-    comptent pas pour les signaux livraison, retours et avis : ceux-ci doivent venir du corps
-    propre à la page, pas d'un bandeau de réassurance répété.
+    Bandeaux de réassurance (« Livraison gratuite dès 45 € », moyens de paiement), mentions
+    de gabarit : ils sont retirés du texte analysé, donc des mots-clés et des signaux
+    livraison, retours et avis, qui doivent venir du corps propre à la page.
     """
     pages = list(pages)
     if len(pages) < PAGES_MIN_REPETITION:
@@ -293,11 +302,14 @@ def compteurs(
 ) -> dict[str, str | int]:
     """Colonnes de contenu du CSV pour une page, une fois les blocs répétés retirés.
 
-    `gabarit` (voir `blocs_gabarit`) : blocs ignorés pour les signaux livraison, retours, avis.
+    `gabarit` (voir `blocs_gabarit`) : blocs répétés sur une grande part du site, retirés comme
+    `repetes` du texte, des mots-clés et des signaux livraison, retours, avis.
+    Un bouton d'achat n'est jamais retiré comme bloc répété : sur des fiches qui font
+    l'essentiel du site, « Ajouter au panier » est sur toutes les pages, et c'est le vrai bouton.
     """
-    blocs = [b for b in page.blocs if _cle(b) not in repetes]
-    propres = [b for b in blocs if _cle(b) not in gabarit]
-    appels = [a for a in page.appels_action if _cle(a) not in repetes]
+    blocs = [b for b in page.blocs if _cle(b) not in repetes and _cle(b) not in gabarit]
+    propres = blocs
+    appels = [a for a in page.appels_action if ACHAT.search(a) or _cle(a) not in repetes]
     montants = sum(len(PRIX.findall(b)) for b in blocs)
     return {
         "titre": page.titre,

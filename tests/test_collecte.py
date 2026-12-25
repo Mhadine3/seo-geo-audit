@@ -10,9 +10,12 @@ import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from unittest import mock
 
+from src.collecte import client as client_http
 from src.collecte.__main__ import main
 from src.collecte.client import ClientPoli
+from src.collecte.pages import delai_valide
 from src.collecte.decouverte import sections
 from src.collecte.robots import Robots
 
@@ -51,8 +54,38 @@ class TestSections(unittest.TestCase):
         )
 
 
+class TestDelaiMinimum(unittest.TestCase):
+    def test_jamais_sous_une_seconde(self):
+        self.assertEqual(ClientPoli(0).delai, 1.0)
+        self.assertEqual(ClientPoli(0.2).delai, 1.0)
+        self.assertEqual(ClientPoli(3).delai, 3)
+        self.assertEqual(delai_valide("1"), 1.0)
+        with self.assertRaises(Exception):
+            delai_valide("0.5")
+
+
+class TestCadenceParDomaine(unittest.TestCase):
+    """Sans réseau : la session HTTP est simulée, on relève les attentes demandées."""
+
+    def test_attente_par_domaine(self):
+        client = ClientPoli(delai=1.0)
+        client._robots = {o: __import__("src.collecte.robots", fromlist=["Robots"]).Robots("", "x")
+                          for o in ("https://a.example", "https://www.a.example", "https://b.example")}
+        reponse = mock.MagicMock(status_code=200, headers={})
+        attentes = []
+        with (mock.patch.object(client._session, "request", return_value=reponse),
+              mock.patch("src.collecte.client.time.sleep", side_effect=attentes.append)):
+            for url in ("https://a.example/1", "https://www.a.example/2", "https://b.example/1"):
+                client.statut(url)
+        self.assertEqual(len(attentes), 1)  # seule la 2e requête vers a.example attend
+        self.assertGreater(attentes[0], 0.9)
+
+
 class TestSiteLocal(unittest.TestCase):
     def setUp(self):
+        minimum = mock.patch.object(client_http, "DELAI_MIN", 0)  # serveur local : pas d'attente
+        minimum.start()
+        self.addCleanup(minimum.stop)
         self.requetes = []
         test = self
 
@@ -97,54 +130,69 @@ class TestSiteLocal(unittest.TestCase):
         }
 
     def lancer(self, *options):
+        """Renvoie (code, lignes de l'inventaire, lignes du contenu)."""
         with tempfile.TemporaryDirectory() as dossier:
-            sortie = Path(dossier) / "inventaire.csv"
             with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
-                code = main(["--url", self.base, "--delai", "0", "--sortie", str(sortie), *options])
-            if not sortie.exists():
-                return code, None
-            with sortie.open(encoding="utf-8", newline="") as fichier:
-                return code, list(csv.reader(fichier))
+                code = main(["--url", self.base, "--delai", "0", "--dossier", dossier, *options])
+            fichiers = sorted(Path(dossier).glob("*.csv"))
+            if not fichiers:
+                return code, None, None
+            lus = {}
+            for chemin in fichiers:
+                with chemin.open(encoding="utf-8", newline="") as fichier:
+                    lus[chemin.name.split("_")[0]] = list(csv.reader(fichier))
+            return code, lus["inventaire"], lus["contenu"]
 
-    def test_inventaire_csv(self):
-        code, lignes = self.lancer()
+    def test_passage_unique_part_du_sitemap(self):
+        code, inventaire, contenu = self.lancer()
         self.assertEqual(code, 0)
-        self.assertEqual(lignes[0], ["url", "section", "statut_http"])
-        self.assertCountEqual(lignes[1:], [
+        self.assertEqual(inventaire[0], ["url", "section", "statut_http"])
+        # Sitemap présent : /sans-head, lié depuis l'accueil mais absent du sitemap, n'est pas suivi.
+        self.assertCountEqual(inventaire[1:], [
             [f"{self.base}/", "/", "200"],
-            [f"{self.base}/sans-head", "/", "200"],
             [f"{self.base}/blog/a", "/blog/", "200"],
             [f"{self.base}/blog/b", "/blog/", "200"],
             [f"{self.base}/ancienne", "/", "301"],
             [f"{self.base}/disparue", "/", "404"],
         ])
-        chemins = [chemin for _, chemin, _ in self.requetes]
-        self.assertEqual(chemins[0], "/robots.txt")
-        self.assertNotIn("/prive/x", chemins)
+        self.assertEqual(len(contenu) - 1, 5)  # une ligne de contenu par URL
+        requetes = [(m, c) for m, c, _ in self.requetes]
+        self.assertEqual(requetes[0], ("GET", "/robots.txt"))
+        self.assertNotIn(("GET", "/prive/x"), requetes)
+        self.assertNotIn("HEAD", {m for m, _ in requetes})  # plus de vérification de statut à part
+        pages = [c for m, c in requetes if not c.endswith((".txt", ".xml", ".gz"))]
+        self.assertEqual(sorted(pages), sorted(["/", "/blog/a", "/blog/b", "/ancienne", "/disparue"]))
 
-    def test_max_statuts_garde_toutes_les_urls(self):
-        _, lignes = self.lancer("--max-statuts", "1")
-        self.assertEqual(len(lignes) - 1, 6)
-        self.assertEqual([ligne[2] for ligne in lignes[1:]], ["200"] + [""] * 5)
+    def test_sans_sitemap_les_liens_de_l_accueil(self):
+        self.pages["/robots.txt"] = (200, b"User-agent: *\nDisallow: /prive")
+        _, inventaire, _ = self.lancer()
+        self.assertCountEqual([l[0] for l in inventaire[1:]], [f"{self.base}/", f"{self.base}/sans-head"])
+        self.assertEqual([c for _, c, _ in self.requetes].count("/"), 1)  # accueil lu une fois
+
+    def test_max_pages_garde_toutes_les_urls(self):
+        _, inventaire, contenu = self.lancer("--max-pages", "1")
+        self.assertEqual(len(inventaire) - 1, 5)
+        self.assertEqual(sorted(l[2] for l in inventaire[1:]), [""] * 4 + ["200"])
+        self.assertEqual(len(contenu) - 1, 1)
 
     def test_robots_en_erreur_bloque_toute_collecte(self):
         self.pages["/robots.txt"] = (500, b"")
-        self.assertEqual(self.lancer(), (1, None))
+        self.assertEqual(self.lancer(), (1, None, None))
         self.assertEqual({chemin for _, chemin, _ in self.requetes}, {"/robots.txt"})
 
-    def test_cadence(self):
+    def test_cadence_meme_domaine(self):
         client = ClientPoli(delai=0.2)
         for _ in range(2):
             client.statut(f"{self.base}/")
-        instants = [t for _, _, t in self.requetes]
-        for avant, apres in zip(instants, instants[1:]):
-            self.assertGreaterEqual(apres - avant, 0.18)
+        pages = [t for _, chemin, t in self.requetes if chemin == "/"]
+        self.assertGreaterEqual(pages[1] - pages[0], 0.18)
 
     def test_crawl_delay_plus_long_l_emporte(self):
         self.pages["/robots.txt"] = (200, b"User-agent: *\nCrawl-delay: 7\n")
         client = ClientPoli(delai=1)
         client.robots(self.base)
-        self.assertEqual(client.delai, 7)
+        self.assertEqual(client.delai_pour(self.base), 7)
+        self.assertEqual(client.delai_pour("https://autre.example/"), 1)  # ce domaine seulement
 
 
 if __name__ == "__main__":
