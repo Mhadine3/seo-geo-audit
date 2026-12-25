@@ -1,6 +1,8 @@
 """Classifieur de type de page : TF-IDF (uni + bigrammes) + régression logistique.
 
-La règle passe d'abord, le modèle ne décide que des pages sans règle (`classer`). L'accueil est
+La règle passe d'abord, le modèle ne décide que des pages sans règle (`classer`). Un modèle
+par langue : sur le chemin modèle, le routeur (`langue.py`) détecte la langue de la page et
+choisit le modèle ; les règles, structurelles, sont communes à toutes les langues. L'accueil est
 reconnu par son URL seulement : son texte ressemble à celui d'une page de service ou de
 catégorie, et l'apprendre au modèle brouillait ces deux types.
 
@@ -10,8 +12,8 @@ Contre les fuites :
   sont pas donnés : il les recopierait au lieu d'apprendre à quoi ressemble une page ;
 - aucun domaine commun entre entraînement et test (deux pages d'un même site partagent leur
   gabarit), aucun texte en double ;
-- vocabulaire, IDF et réglages appris sur l'entraînement seul (validation croisée par
-  domaine) ; aucun réglage n'est choisi sur le lot de test.
+- vocabulaire et IDF appris sur l'entraînement seul ; réglages fixés d'avance, aucun n'est
+  choisi sur un lot de test.
 """
 
 from __future__ import annotations
@@ -23,20 +25,23 @@ from urllib.parse import urlsplit
 import pandas as pd
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.linear_model import LogisticRegression
-from sklearn.model_selection import GridSearchCV, StratifiedGroupKFold
 from sklearn.pipeline import Pipeline
 
 from ..extraction.tfidf import Analyseur, ConfigTfidf
+from .langue import LANGUE_DEFAUT, router
 from .regles import TYPES, etiqueter
 
 NON_CLASSEE = "non classée"  # page sans texte : le modèle n'a rien à lire
-# scikit-learn 1.10 remplace C par alpha = 1/C : mêmes valeurs, mêmes résultats.
-_REGULARISATION = (
-    {"regression__alpha": [1.0, 0.1, 0.01]}
-    if "alpha" in signature(LogisticRegression).parameters
-    else {"regression__C": [1.0, 10.0, 100.0]}
-)
-GRILLE = {"tfidf__min_df": [2, 5], **_REGULARISATION}
+# Réglages fixés d'avance, sans recherche, pour les deux langues : C = 1, min_df = 5, poids
+# équilibrés. scikit-learn 1.10 remplace C par alpha = 1/C : même valeur, mêmes résultats.
+_REGLAGES = {
+    "tfidf__min_df": 5,
+    **({"regression__alpha": 1.0} if "alpha" in signature(LogisticRegression).parameters
+       else {"regression__C": 1.0}),
+    "regression__class_weight": "balanced",
+}
+REGLAGES_EN = dict(_REGLAGES)
+REGLAGES_FR = dict(_REGLAGES)
 _SECONDS_NIVEAUX = {"ac", "co", "com", "edu", "gov", "net", "org"}
 
 
@@ -83,14 +88,29 @@ def separer(corpus: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame, dict[str,
     return entrainement, test, ecartees
 
 
-def entrainer(pages: pd.DataFrame, colonne: str) -> GridSearchCV:
-    """Réglages choisis par validation croisée (F1 macro), sans jamais couper un domaine."""
-    pages = pages[~pages[colonne].isin(["", "accueil"])]
-    recherche = GridSearchCV(
-        _pipeline(), GRILLE, scoring="f1_macro", n_jobs=-1,
-        cv=StratifiedGroupKFold(n_splits=5, shuffle=True, random_state=0),
+def separer_fr(corpus: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame, dict[str, int]]:
+    """(entraînement, test réservé, effectifs écartés) du corpus français.
+
+    Colonnes attendues : `lot` (« entrainement », « test réservé » ou autre, ignoré) et
+    `etiquette` (vérité terrain). Une page d'entraînement est écartée si son texte est vide,
+    en double, ou identique à une page du test réservé.
+    """
+    test = corpus[corpus["lot"] == "test réservé"]
+    candidates = corpus[corpus["lot"] == "entrainement"]
+    sans_texte = candidates["mots"].astype(int) == 0
+    doublon = candidates["texte"].duplicated() | candidates["texte"].isin(set(test["texte"]))
+    entrainement = candidates[~sans_texte & ~doublon].assign(
+        domaine=lambda d: d["url"].map(domaine)
     )
-    return recherche.fit(textes(pages), pages[colonne], groups=pages["domaine"])
+    ecartees = {"sans texte": int(sans_texte.sum()), "texte en double ou présent dans le test":
+                int((doublon & ~sans_texte).sum())}
+    return entrainement, test.assign(domaine=test["url"].map(domaine)), ecartees
+
+
+def entrainer_fixe(pages: pd.DataFrame, colonne: str, reglages: dict) -> Pipeline:
+    """Entraînement à réglages fixés d'avance, sans recherche."""
+    pages = pages[~pages[colonne].isin(["", "accueil"])]
+    return _pipeline().set_params(**reglages).fit(textes(pages), pages[colonne])
 
 
 def predire(modele, pages: pd.DataFrame) -> pd.DataFrame:
@@ -104,15 +124,36 @@ def predire(modele, pages: pd.DataFrame) -> pd.DataFrame:
     return resultat
 
 
-def classer(modele, pages: pd.DataFrame) -> pd.DataFrame:
-    """Colonnes `type`, `source` (« règle » ou « modèle ») et `confiance` (modèle seul)."""
+def classer(modeles, pages: pd.DataFrame) -> pd.DataFrame:
+    """Colonnes `type`, `source` (« règle » ou « modèle »), `confiance` (modèle seul) et, pour
+    les pages décidées par le modèle, `langue`, `modele` et `repli` (voir `langue.router`).
+
+    `modeles` : {code de langue: modèle}, ou un modèle seul (pris comme modèle par défaut).
+    """
+    if not isinstance(modeles, dict):
+        modeles = {LANGUE_DEFAUT: modeles}
     regles = pd.Series([etiqueter(p) or "" for p in pages.to_dict("records")], index=pages.index)
-    resultat = predire(modele, pages).assign(source="modèle")
-    resultat.loc[resultat["type"] == NON_CLASSEE, "source"] = ""
+    resultat = pd.DataFrame(
+        {"type": NON_CLASSEE, "source": "", "confiance": float("nan"),
+         "langue": "", "modele": "", "repli": ""},
+        index=pages.index,
+    )
     avec_regle = regles != ""
     resultat.loc[avec_regle, "type"] = regles[avec_regle]
     resultat.loc[avec_regle, "source"] = "règle"
-    resultat.loc[avec_regle, "confiance"] = float("nan")
+
+    lisibles = pages["mots"].astype(int) > 0
+    chemin_modele = ~avec_regle & lisibles
+    if chemin_modele.any():
+        # Langue du site : comptée sur toutes ses pages lisibles, pas seulement le chemin modèle.
+        routage = router(
+            textes(pages[lisibles]), pages.loc[lisibles, "url"].map(domaine), set(modeles)
+        ).loc[chemin_modele[chemin_modele].index]
+        resultat.loc[routage.index, ["langue", "modele", "repli"]] = routage.to_numpy()
+        for langue, lignes in routage.groupby("modele").groups.items():
+            prediction = predire(modeles[langue], pages.loc[lignes])
+            resultat.loc[lignes, ["type", "confiance"]] = prediction[["type", "confiance"]].to_numpy()
+            resultat.loc[lignes, "source"] = "modèle"
     return resultat
 
 

@@ -2,3 +2,4 @@ requests>=2.31,<3
 beautifulsoup4>=4.12,<5
 scikit-learn>=1.4,<2
 pandas>=2.1,<4
+py3langid==0.4.0

@@ -18,12 +18,15 @@ Le pipeline est validé genre de site par genre de site : voir [matrice-couvertu
 
 Six types, définis dans [`src/modeles/regles.py`](src/modeles/regles.py) : **produit**, **catégorie**, **éditorial**, **accueil**, **service**, **autre**. Une règle fixe décide quand elle s'applique (URL et compteurs de la page) ; sinon, un modèle TF-IDF + régression logistique classe la page d'après son texte seul. L'accueil est reconnu par son URL uniquement.
 
+Un modèle par langue : les règles sont communes, et quand aucune ne décide, un routeur de langue ([`src/modeles/langue.py`](src/modeles/langue.py), py3langid, hors ligne) envoie la page au modèle anglais ou au modèle français. Texte de moins de 30 mots : langue majoritaire du site ; langue sans modèle : modèle anglais. Réglages des deux modèles fixés d'avance, sans recherche : C = 1, min_df = 5, poids de classes équilibrés.
+
 Évaluation sur le lot de test du corpus public WCXB (Murrough Foley, CC-BY-4.0), contre les types annotés par les auteurs du corpus, sans domaine commun avec l'entraînement :
 
-- **Accuracy hors accueil : 388/480 (80,8 %)**. L'accueil est exclu de ce chiffre : il n'est pas annoté dans WCXB, la référence et la règle y sont toutes deux l'URL racine, donc justes par construction.
-- Le corpus WCXB est quasi uniquement en anglais : **les performances sur des pages en français ne sont pas évaluées**.
+- **Accuracy hors accueil : 392/480 (81,7 %)**, routeur actif (aucune page du test WCXB n'est envoyée au modèle français). L'accueil est exclu de ce chiffre : il n'est pas annoté dans WCXB, la référence et la règle y sont toutes deux l'URL racine, donc justes par construction.
+- Le corpus WCXB est quasi uniquement en anglais.
+- Modèle français : entraîné sur `data/corpus_fr.csv` (deux sites, étiquettes issues de la structure d'URL des sites et de pages nommées). Test réservé de 16 pages : **13/16**, éditorial 9/12, autre 4/4. Ces 16 pages viennent d'un site présent dans l'entraînement : le score est probablement optimiste.
 
-Le rapport complet (matrice de confusion, résultats par type) est écrit dans `data/evaluation_type_page.md` à chaque entraînement.
+Le rapport complet (matrice de confusion, résultats par type) est écrit dans `data/evaluation_type_page.md` (anglais) et `data/evaluation_type_page_fr.md` (français) à chaque entraînement.
 
 ## Installation et réentraînement du modèle
 
@@ -33,9 +36,10 @@ Le corpus et le modèle ne sont **pas versionnés** : le dossier `data/` est ign
 pip install -r requirements.txt
 python -m src.modeles corpus      # télécharge WCXB (git requis) → data/corpus_wcxb.csv
 python -m src.modeles entrainer   # entraîne, évalue → data/modele_type_page.joblib, data/evaluation_type_page.md
+python -m src.modeles entrainer --langue fr --corpus data/corpus_fr.csv   # → data/modele_type_page_fr.joblib
 ```
 
-La version du corpus est figée par son commit : le même corpus est reconstruit sur n'importe quelle machine. Le modèle enregistre la version de scikit-learn utilisée ; si elle change, `python -m src.modeles predire` refuse de le charger et il faut relancer `entrainer`.
+La version du corpus est figée par son commit : le même corpus est reconstruit sur n'importe quelle machine ; deux entraînements successifs sur le même corpus, même machine, ont donné un fichier modèle identique octet pour octet. Le corpus français n'est pas reconstruit par une commande du dépôt. Le modèle enregistre la version de scikit-learn utilisée ; si elle change, `python -m src.modeles predire` refuse de le charger et il faut relancer `entrainer`.
 
 ## État
 

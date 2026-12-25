@@ -1,8 +1,12 @@
 """CLI du classifieur de type de page.
 
 python -m src.modeles corpus                               télécharge et convertit le corpus
-python -m src.modeles entrainer                            entraîne, évalue, enregistre
-python -m src.modeles predire --contenu data/contenu_x.csv ajoute le type au CSV du site
+python -m src.modeles entrainer                            modèle anglais (WCXB), réglages
+                                                           fixes : entraîne, évalue, enregistre
+python -m src.modeles entrainer --langue fr --corpus data/corpus_fr.csv
+                                                           modèle français, réglages fixes
+python -m src.modeles predire --contenu data/contenu_x.csv ajoute le type au CSV du site ; le
+                                                           routeur de langue choisit le modèle
 """
 
 from __future__ import annotations
@@ -17,7 +21,8 @@ import pandas as pd
 import sklearn
 
 from .classifieur import (
-    NON_CLASSEE, Evaluation, classer, entrainer, evaluer, predire, separer, textes,
+    NON_CLASSEE, REGLAGES_EN, REGLAGES_FR, Evaluation, classer, entrainer_fixe, evaluer, predire,
+    separer, separer_fr, textes,
 )
 from .corpus import convertir, telecharger
 from .regles import TYPES
@@ -25,7 +30,11 @@ from .regles import TYPES
 CORPUS = Path("data/corpus_wcxb.csv")
 MODELE = Path("data/modele_type_page.joblib")
 RAPPORT = Path("data/evaluation_type_page.md")
-COLONNES = ["type_de_page", "type_source", "type_confiance"]
+CORPUS_FR = Path("data/corpus_fr.csv")
+MODELE_FR = Path("data/modele_type_page_fr.joblib")
+RAPPORT_FR = Path("data/evaluation_type_page_fr.md")
+COLONNES = ["type_de_page", "type_source", "type_confiance", "type_langue", "type_modele",
+            "type_langue_repli"]
 _ANCIENNES = ["type_regle"]
 
 
@@ -56,8 +65,7 @@ def _matrice(evaluation: Evaluation) -> list[str]:
 def _rapport(corpus: pd.DataFrame) -> tuple[str, object]:
     entrainement, test, ecartees = separer(corpus)
     etiquetees = entrainement[~entrainement["regle"].isin(["", "accueil"])]
-    recherche = entrainer(entrainement, "regle")
-    modele = recherche.best_estimator_
+    modele = entrainer_fixe(entrainement, "regle", REGLAGES_EN)
     classement = classer(modele, test)
     predit = classement["type"]
 
@@ -71,7 +79,7 @@ def _rapport(corpus: pd.DataFrame) -> tuple[str, object]:
         source: evaluer(hors_accueil.loc[lignes, "reference"], predit[lignes])
         for source, lignes in classement.loc[hors_accueil.index].groupby("source").groups.items()
     }
-    temoin = entrainer(entrainement, "reference").best_estimator_
+    temoin = entrainer_fixe(entrainement, "reference", REGLAGES_EN)
     plafond = evaluer(hors_accueil["reference"], predire(temoin, hors_accueil)["type"])
 
     effectifs = etiquetees["regle"].value_counts()
@@ -89,8 +97,7 @@ def _rapport(corpus: pd.DataFrame) -> tuple[str, object]:
         *(f"- Écartées de l'entraînement, {motif} : {n}" for motif, n in ecartees.items()),
         f"- Test : {len(test)} pages, {test['domaine'].nunique()} domaines ; domaines communs "
         f"avec l'entraînement : {len(set(test['domaine']) & set(etiquetees['domaine']))}",
-        f"- Réglages retenus en validation croisée : {recherche.best_params_} "
-        f"(F1 macro {recherche.best_score_:.3f})",
+        f"- Réglages fixés d'avance, sans recherche : {REGLAGES_EN}",
         "",
         "## Résultat, contre les types annotés par les auteurs du corpus",
         "",
@@ -120,37 +127,90 @@ def _rapport(corpus: pd.DataFrame) -> tuple[str, object]:
     return "\n".join(lignes) + "\n", modele
 
 
-def _entrainer() -> int:
-    if not CORPUS.exists():
-        print("Corpus absent : lancer d'abord `python -m src.modeles corpus`.", file=sys.stderr)
+def _rapport_fr(corpus: pd.DataFrame) -> tuple[str, object]:
+    entrainement, test, ecartees = separer_fr(corpus)
+    modele = entrainer_fixe(entrainement, "etiquette", REGLAGES_FR)
+    etiquetees = entrainement[~entrainement["etiquette"].isin(["", "accueil"])]
+    classement = classer(modele, test)
+    evaluation = evaluer(test["etiquette"], classement["type"])
+    effectifs = etiquetees["etiquette"].value_counts()
+    lignes = [
+        "# Évaluation du modèle français de type de page",
+        "",
+        "Corpus français étiqueté par vérité terrain (structure d'URL du site, pages nommées), "
+        "jamais par le modèle ni par les règles de classification.",
+        "",
+        "## Données",
+        "",
+        f"- Entraînement : {len(etiquetees)} pages, {etiquetees['domaine'].nunique()} domaines",
+        "- Par type : " + ", ".join(f"{t} {effectifs.get(t, 0)}" for t in TYPES if t != "accueil"),
+        *(f"- Écartées de l'entraînement, {motif} : {n}" for motif, n in ecartees.items()),
+        f"- Test réservé : {len(test)} pages ; domaines communs avec l'entraînement : "
+        f"{len(set(test['domaine']) & set(etiquetees['domaine']))} (même gabarit de site : "
+        "score probablement optimiste)",
+        f"- Réglages fixés d'avance, sans recherche : {REGLAGES_FR}",
+        "",
+        "## Test réservé (règles, puis ce modèle)",
+        "",
+        f"**Accuracy : {_part(evaluation.justes, evaluation.total)}**",
+        "",
+        *_matrice(evaluation),
+    ]
+    return "\n".join(lignes) + "\n", modele
+
+
+def _entrainer(langue: str, corpus: Path | None, sortie: Path | None) -> int:
+    corpus = corpus or (CORPUS_FR if langue == "fr" else CORPUS)
+    sortie = sortie or (MODELE_FR if langue == "fr" else MODELE)
+    rapport_chemin = sortie.with_name(
+        (RAPPORT_FR if langue == "fr" else RAPPORT).name if sortie in (MODELE, MODELE_FR)
+        else f"evaluation_{sortie.stem}.md"
+    )
+    if not corpus.exists():
+        aide = "`python -m src.modeles corpus`" if langue == "en" else "le corpus français"
+        print(f"Corpus absent : {corpus} (préparer d'abord {aide}).", file=sys.stderr)
         return 1
-    rapport, modele = _rapport(_lire(CORPUS))
-    joblib.dump({"modele": modele, "sklearn": sklearn.__version__}, MODELE)
-    RAPPORT.write_text(rapport, encoding="utf-8")
+    rapport, modele = (_rapport_fr if langue == "fr" else _rapport)(_lire(corpus))
+    joblib.dump({"modele": modele, "sklearn": sklearn.__version__}, sortie)
+    rapport_chemin.write_text(rapport, encoding="utf-8")
     print(rapport)
-    print(f"Modèle écrit : {MODELE}\nÉvaluation écrite : {RAPPORT}")
+    print(f"Modèle écrit : {sortie}\nÉvaluation écrite : {rapport_chemin}")
     return 0
+
+
+def _charger(chemin: Path):
+    charge = joblib.load(chemin)  # fichier produit localement ; ne pas en charger d'autre origine
+    if charge["sklearn"] != sklearn.__version__:
+        raise ValueError(f"{chemin} : créé avec une autre version de scikit-learn, le réentraîner")
+    return charge["modele"]
 
 
 def _predire(contenu: Path) -> int:
     if not MODELE.exists():
         print("Modèle absent : lancer d'abord `python -m src.modeles entrainer`.", file=sys.stderr)
         return 1
-    charge = joblib.load(MODELE)  # fichier produit localement ; ne pas en charger d'autre origine
-    if charge["sklearn"] != sklearn.__version__:
-        print("Modèle créé avec une autre version de scikit-learn : le réentraîner.", file=sys.stderr)
+    try:
+        modeles = {"en": _charger(MODELE)}
+        if MODELE_FR.exists():
+            modeles["fr"] = _charger(MODELE_FR)
+    except ValueError as erreur:
+        print(erreur, file=sys.stderr)
         return 1
-    modele = charge["modele"]
+    if "fr" not in modeles:
+        print(f"Modèle français absent ({MODELE_FR}) : toutes les pages vont au modèle anglais.")
 
     site = _lire(contenu).drop(columns=COLONNES + _ANCIENNES, errors="ignore")
     analysees = site[site["mots"] != ""]
-    predictions = classer(modele, analysees)
+    predictions = classer(modeles, analysees)
     ajouts = pd.DataFrame("", index=site.index, columns=COLONNES)  # vide = page non analysée
     ajouts.loc[analysees.index, "type_de_page"] = predictions["type"]
     ajouts.loc[analysees.index, "type_confiance"] = [
         "" if pd.isna(c) else f"{c:.2f}" for c in predictions["confiance"]
     ]
     ajouts.loc[analysees.index, "type_source"] = predictions["source"]
+    ajouts.loc[analysees.index, "type_langue"] = predictions["langue"]
+    ajouts.loc[analysees.index, "type_modele"] = predictions["modele"]
+    ajouts.loc[analysees.index, "type_langue_repli"] = predictions["repli"]
     provisoire = contenu.with_name(contenu.name + ".tmp")
     pd.concat([site, ajouts], axis=1).to_csv(provisoire, index=False, encoding="utf-8")
     provisoire.replace(contenu)
@@ -158,10 +218,19 @@ def _predire(contenu: Path) -> int:
     print(f"Pages classées : {(predictions['type'] != NON_CLASSEE).sum()} / {len(site)}")
     for type_page, nombre in predictions["type"].value_counts().items():
         print(f"  {nombre:>6}  {type_page}")
-    vectoriseur = modele.named_steps["tfidf"]
-    mots = [t for texte in textes(analysees) for t in vectoriseur.analyzer(texte) if " " not in t]
-    connus = sum(m in vectoriseur.vocabulary_ for m in mots)
-    print(f"Mots du site connus du modèle : {_part(connus, len(mots))}")
+    chemin_modele = predictions["source"] == "modèle"
+    print(f"Pages décidées par un modèle : {int(chemin_modele.sum())} / {len(analysees)}")
+    for langue, nombre in predictions.loc[chemin_modele, "modele"].value_counts().items():
+        print(f"  {nombre:>6}  modèle {langue}")
+    for repli, nombre in predictions.loc[chemin_modele & (predictions["repli"] != ""), "repli"].value_counts().items():
+        print(f"  {nombre:>6}  repli : {repli}")
+    for langue, modele in modeles.items():
+        pages_langue = analysees[chemin_modele & (predictions["modele"] == langue)]
+        vectoriseur = modele.named_steps["tfidf"]
+        mots = [t for texte in textes(pages_langue) for t in vectoriseur.analyzer(texte) if " " not in t]
+        if mots:
+            connus = sum(m in vectoriseur.vocabulary_ for m in mots)
+            print(f"Mots connus du modèle {langue} (pages qu'il décide) : {_part(connus, len(mots))}")
     print(f"Colonnes {', '.join(COLONNES)} ajoutées à {contenu}")
     return 0
 
@@ -172,7 +241,14 @@ def main(argv: list[str] | None = None) -> int:
     )
     actions = parser.add_subparsers(dest="action", required=True)
     actions.add_parser("corpus", help="télécharge et convertit le corpus public WCXB")
-    actions.add_parser("entrainer", help="entraîne, évalue et enregistre le modèle")
+    entrainement = actions.add_parser("entrainer", help="entraîne, évalue et enregistre un modèle")
+    entrainement.add_argument(
+        "--langue", choices=["en", "fr"], default="en",
+        help="en : corpus WCXB ; fr : corpus français (colonnes lot, etiquette) ; réglages "
+        "fixés d'avance dans les deux cas (défaut : %(default)s)",
+    )
+    entrainement.add_argument("--corpus", type=Path, help=f"défaut : {CORPUS} ou {CORPUS_FR}")
+    entrainement.add_argument("--sortie", type=Path, help=f"défaut : {MODELE} ou {MODELE_FR}")
     prediction = actions.add_parser("predire", help="ajoute le type de page au CSV d'un site")
     prediction.add_argument("--contenu", type=Path, required=True, help="CSV de l'étape 2")
     args = parser.parse_args(argv)
@@ -187,7 +263,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Corpus écrit : {CORPUS} ({ecrites} pages ; {sans_url} écartées car sans URL)")
         return 0
     if args.action == "entrainer":
-        return _entrainer()
+        return _entrainer(args.langue, args.corpus, args.sortie)
     try:
         return _predire(args.contenu)
     except (OSError, KeyError) as erreur:

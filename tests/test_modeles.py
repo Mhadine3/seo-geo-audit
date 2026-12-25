@@ -19,7 +19,17 @@ from src.modeles import __main__ as cli
 from src.modeles.classifieur import (
     NON_CLASSEE, _pipeline, classer, domaine, evaluer, predire, separer, textes,
 )
+from src.modeles import langue
 from src.modeles.regles import etiqueter
+
+FRANCAIS = ("Notre savon artisanal est fabriqué à la main dans notre atelier avec des huiles "
+            "végétales, du beurre de karité et du lait d'ânesse. Il nettoie la peau en douceur, "
+            "sans dessécher, et convient aux peaux sensibles comme aux peaux sèches. Nous le "
+            "faisons sécher pendant six semaines avant de l'envoyer.")
+ANGLAIS = ("Our coffee is roasted by hand in small batches every week, then shipped the same day "
+           "so that it reaches you fresh. In this guide we explain how to dial in your espresso "
+           "grinder at home, which ratio to start with, and how to adjust the grind size when "
+           "the shot runs too fast or too slow.")
 
 
 def page(url, texte="un texte", mots=500, montants=0, cta="", **autres):
@@ -134,6 +144,16 @@ class TestPrediction(unittest.TestCase):
         self.assertEqual(list(resultat["type"]), ["service", "produit"])
         self.assertEqual(list(resultat["source"]), ["règle", "modèle"])
 
+    def test_un_modele_par_langue(self):
+        francais = _pipeline().set_params(tfidf__min_df=1).fit(
+            [FRANCAIS, FRANCAIS + " article"], ["éditorial", "autre"]
+        )
+        pages = pd.DataFrame([page("https://x.fr/a", FRANCAIS), page("https://y.com/b", ANGLAIS),
+                              page("https://x.fr/regle/contact", FRANCAIS)])
+        resultat = classer({"en": self.modele, "fr": francais}, pages)
+        self.assertEqual(list(resultat["modele"]), ["fr", "en", ""])  # la règle ne route pas
+        self.assertEqual(list(resultat["source"]), ["modèle", "modèle", "règle"])
+
     def test_colonnes_ajoutees_au_csv_sans_rien_perdre(self):
         with tempfile.TemporaryDirectory() as dossier:
             contenu, modele = Path(dossier, "contenu_x.csv"), Path(dossier, "m.joblib")
@@ -144,7 +164,9 @@ class TestPrediction(unittest.TestCase):
             ])
             avant.to_csv(contenu, index=False)
             joblib.dump({"modele": self.modele, "sklearn": sklearn.__version__}, modele)
-            with mock.patch.object(cli, "MODELE", modele), contextlib.redirect_stdout(io.StringIO()):
+            with mock.patch.object(cli, "MODELE", modele), \
+                    mock.patch.object(cli, "MODELE_FR", Path(dossier, "absent.joblib")), \
+                    contextlib.redirect_stdout(io.StringIO()):
                 for _ in range(2):  # relancer ne duplique pas les colonnes
                     self.assertEqual(cli.main(["predire", "--contenu", str(contenu)]), 0)
             apres = cli._lire(contenu)
@@ -152,6 +174,78 @@ class TestPrediction(unittest.TestCase):
         pd.testing.assert_frame_equal(apres[avant.columns], avant, check_dtype=False)
         self.assertEqual(list(apres["type_de_page"]), ["produit", NON_CLASSEE, ""])
         self.assertEqual(list(apres["type_source"]), ["règle", "", ""])
+
+
+class TestRouteurDeLangue(unittest.TestCase):
+    def router(self, textes, sites, modeles=("en", "fr")):
+        return langue.router(pd.Series(textes), pd.Series(sites), set(modeles))
+
+    def test_texte_francais_vers_le_modele_francais(self):
+        r = self.router([FRANCAIS], ["x.fr"]).iloc[0]
+        self.assertEqual((r["langue"], r["modele"], r["repli"]), ("fr", "fr", ""))
+
+    def test_texte_anglais_vers_le_modele_anglais(self):
+        r = self.router([ANGLAIS], ["y.com"]).iloc[0]
+        self.assertEqual((r["langue"], r["modele"], r["repli"]), ("en", "en", ""))
+
+    def test_texte_court_prend_la_langue_majoritaire_du_site(self):
+        r = self.router([FRANCAIS, FRANCAIS, ANGLAIS, "Panier"], ["x.fr"] * 4)
+        self.assertEqual(tuple(r.iloc[3]), ("fr", "fr", langue.REPLI_TEXTE_COURT))
+
+    def test_texte_court_sur_un_site_sans_texte_long_va_a_l_anglais(self):
+        r = self.router(["Panier", "Connexion"], ["x.fr", "x.fr"]).iloc[0]
+        self.assertEqual(tuple(r), ("en", "en", langue.REPLI_SITE_SANS_TEXTE))
+
+    def test_langue_sans_modele_va_a_l_anglais(self):
+        allemand = ("Unser Kaffee wird jede Woche in kleinen Mengen von Hand geröstet und noch am "
+                    "selben Tag verschickt, damit er frisch bei Ihnen ankommt. In dieser Anleitung "
+                    "erklären wir, wie Sie Ihre Espressomühle zu Hause richtig einstellen.")
+        r = self.router([allemand], ["z.de"]).iloc[0]
+        self.assertEqual(tuple(r), ("de", "en", langue.REPLI_SANS_MODELE))
+
+    def test_meme_texte_meme_langue(self):
+        self.assertEqual({langue.detecter(FRANCAIS) for _ in range(5)}, {"fr"})
+
+
+class TestEntrainementFrancais(unittest.TestCase):
+    def test_cli_entraine_et_predire_route(self):
+        lignes = [page(f"https://a.fr/actu-{i}", f"{FRANCAIS} actualité {i}", lot="entrainement",
+                       etiquette="éditorial") for i in range(6)]
+        lignes += [page(f"https://a.fr/compte-{i}", f"{FRANCAIS} connexion compte mot de passe {i}",
+                        lot="entrainement", etiquette="autre") for i in range(6)]
+        lignes += [page("https://a.fr/actu-test", f"{FRANCAIS} actualité test", lot="test réservé",
+                        etiquette="éditorial"),
+                   page("https://a.fr/dup", f"{FRANCAIS} actualité test", lot="entrainement",
+                        etiquette="éditorial")]  # même texte que le test : écartée
+        with tempfile.TemporaryDirectory() as dossier:
+            corpus, sortie = Path(dossier, "corpus_fr.csv"), Path(dossier, "fr.joblib")
+            pd.DataFrame(lignes).to_csv(corpus, index=False)
+            reglages = {**cli.REGLAGES_FR, "tfidf__min_df": 1}  # mini-corpus : mots rares
+            with mock.patch.object(cli, "REGLAGES_FR", reglages), \
+                    contextlib.redirect_stdout(io.StringIO()) as sortie_texte:
+                code = cli.main(["entrainer", "--langue", "fr", "--corpus", str(corpus),
+                                 "--sortie", str(sortie)])
+            self.assertEqual(code, 0)
+            self.assertIn("Entraînement : 12 pages", sortie_texte.getvalue())
+            self.assertIn("texte en double ou présent dans le test : 1", sortie_texte.getvalue())
+            francais = joblib.load(sortie)["modele"]
+
+            anglais = _pipeline().set_params(tfidf__min_df=1).fit(
+                [ANGLAIS, ANGLAIS + " shop"], ["éditorial", "catégorie"]
+            )
+            en = Path(dossier, "en.joblib")
+            joblib.dump({"modele": anglais, "sklearn": sklearn.__version__}, en)
+            contenu = Path(dossier, "contenu_a.fr.csv")
+            pd.DataFrame([page("https://a.fr/x", FRANCAIS), page("https://a.fr/y", "Panier")]).to_csv(
+                contenu, index=False
+            )
+            with mock.patch.object(cli, "MODELE", en), mock.patch.object(cli, "MODELE_FR", sortie), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(cli.main(["predire", "--contenu", str(contenu)]), 0)
+            apres = cli._lire(contenu)
+        self.assertEqual(list(apres["type_modele"]), ["fr", "fr"])
+        self.assertEqual(list(apres["type_langue_repli"]), ["", langue.REPLI_TEXTE_COURT])
+        self.assertTrue(set(apres["type_de_page"]) <= {"éditorial", "autre"})
 
 
 if __name__ == "__main__":
