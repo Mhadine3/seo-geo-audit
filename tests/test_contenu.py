@@ -12,8 +12,8 @@ from pathlib import Path
 from unittest import mock
 
 from src.collecte import pages as cli
-from src.collecte.contenu import analyser, blocs_repetes, compteurs
-from src.collecte.signaux import APPEL_ACTION, AVIS, LIVRAISON, PRIX, RETOURS
+from src.collecte.contenu import analyser, blocs_gabarit, blocs_repetes, compteurs
+from src.collecte.signaux import ACHAT, APPEL_ACTION, AVIS, LIVRAISON, PRIX, RETOURS
 
 PAGES = Path(__file__).parent / "pages"
 
@@ -35,6 +35,7 @@ class TestPagesFixes(unittest.TestCase):
             "prix": "oui", "montants_nombre": 2, "avis": "oui",
             "cta_nombre": 1, "cta": "Ajouter au panier",
             "livraison": "oui", "retours": "oui",
+            "offre_principale": "oui", "offres_meme_niveau": 0, "offres_nombre": 1,
             "texte": "Savon à l'argan | Un savon doux, fabriqué à Lyon. | 12,90 € au lieu de 15€ | "
                      "4,8/5 (27 avis) | Ajouter au panier | Livraison et retours | Livraison en 48 h | "
                      "Retours gratuits sous 30 jours | Composition | Huile d'argan, eau.",
@@ -48,6 +49,7 @@ class TestPagesFixes(unittest.TestCase):
             "h1_nombre": 1, "h1": "Choisir son savon", "h2_nombre": 1, "h2": "Script de calcul",
             "mots": 35, "mots_code": 3, "prix": "non", "montants_nombre": 0, "avis": "non",
             "cta_nombre": 0, "cta": "", "livraison": "non", "retours": "non",
+            "offre_principale": "non", "offres_meme_niveau": 0, "offres_nombre": 0,  # « $20 » est du code
         })
         self.assertTrue(texte.startswith("Choisir son savon | Par la rédaction | À notre avis"))
         self.assertNotIn("Accueil", texte)
@@ -72,8 +74,11 @@ class TestPagesFixes(unittest.TestCase):
 class TestSignaux(unittest.TestCase):
     def test_motifs(self):
         cas = [
-            (PRIX, ["12 €", "1 299,00 €", "29€90", "$1,299.99", "£5", "20 euros", "300 MAD"],
-             ["5 M€", "$2 million", "$HOME", "12 mois", "€"]),
+            (PRIX, ["12 €", "1 299,00 €", "29€90", "$1,299.99", "£5", "20 euros", "300 MAD",
+                    "3,00 €", "3,00€", "€ 3,00", "€3,00", "4.50 EUR", "4.50EUR", "€\u00a012,50"],
+             ["5 M€", "$2 million", "$HOME", "12 mois", "€", "€ 5 M"]),
+            (ACHAT, ["Ajouter au panier", "Acheter", "J'achète", "Add to cart", "Buy now"],
+             ["Achat sécurisé", "Paiement", "En savoir plus"]),
             (AVIS, ["27 avis", "1,204 reviews", "4.8 out of 5", "★★★★☆", "Avis clients"],
              ["à notre avis", "code reviews", "le 4/5/2026"]),
             (LIVRAISON, ["Livraison offerte", "Free shipping", "livré en 48 h"],
@@ -88,6 +93,96 @@ class TestSignaux(unittest.TestCase):
                 self.assertTrue(motif.search(texte), texte)
             for texte in negatifs:
                 self.assertFalse(motif.search(texte), texte)
+
+
+class TestPrixEntiers(unittest.TestCase):
+    def test_le_montant_entier_est_reconnu(self):
+        for texte, montant in [("Prix : € 3,00 TTC", "€ 3,00"), ("le lot 4.50 EUR", "4.50 EUR"),
+                               ("soit 3,00€ pièce", "3,00€"), ("4.50EUR", "4.50EUR")]:
+            self.assertEqual(PRIX.search(texte).group(0), montant)
+
+
+def _vignette(nom, prix, bouton=""):
+    return (f'<li><div class="vignette"><a href="/p/{nom}">{nom.title()}</a>'
+            f'<span>{prix}</span>{bouton}</div></li>')
+
+
+class TestOffres(unittest.TestCase):
+    def test_fiche_avec_suggestions_une_offre_principale(self):
+        suggestions = "".join(_vignette(n, f"{i},00 €") for i, n in enumerate(["a", "b", "c", "d"], 3))
+        page = analyser(
+            '<main><div class="fiche"><h1>Savon argan</h1><p>Prix : € 8,50</p>'
+            '<form><button>Ajouter au panier</button></form></div>'
+            f'<section><h2>Vous aimerez aussi</h2><ul>{suggestions}</ul></section></main>'
+        )
+        self.assertEqual((page.offre_principale, page.offres_meme_niveau, page.offres_nombre),
+                         (True, 4, 5))
+
+    def test_h1_du_produit_apres_un_h1_de_menu(self):
+        page = analyser(
+            '<div id="mobile-menu-header"><h1>Menu</h1></div>'
+            '<div class="offre"><h1>Doudoune légère</h1><p>229,00 €</p>'
+            '<form><button>Add to cart</button></form></div>'
+        )
+        self.assertEqual((page.offre_principale, page.h1), (True, ["Menu", "Doudoune légère"]))
+
+    def test_grille_plusieurs_offres_au_meme_niveau(self):
+        tuiles = "".join(_vignette(n, "4.50 EUR", "<button>Acheter</button>") for n in "abc")
+        page = analyser(f"<main><h1>Savons</h1><ul>{tuiles}</ul></main>")
+        self.assertEqual((page.offre_principale, page.offres_meme_niveau, page.offres_nombre),
+                         (False, 3, 3))
+
+    def test_vignettes_sans_bouton_comptees_comme_offres(self):
+        tuiles = "".join(_vignette(n, "3,00 €") for n in "abcde")
+        page = analyser(f"<main><h1>Gamme argan</h1><ul>{tuiles}</ul></main>")
+        self.assertEqual((page.offre_principale, page.offres_meme_niveau), (False, 5))
+
+    def test_bouton_hors_du_bloc_du_h1_pas_d_offre_principale(self):
+        page = analyser(
+            "<main><h1>Nos savons</h1><p>Un savon pour chaque peau.</p>"
+            f"<ul>{_vignette('a', '5 €', '<button>Acheter</button>')}</ul></main>"
+        )
+        self.assertEqual((page.offre_principale, page.offres_meme_niveau), (False, 1))
+
+    def test_montants_sans_offre(self):
+        page = analyser("<main><h1>Tarifs</h1><p>Livraison 4,90 €</p><p>Express 9,90 €</p></main>")
+        self.assertEqual((page.offre_principale, page.offres_nombre), (False, 0))
+
+
+class TestPiedEtNavigation(unittest.TestCase):
+    def test_pied_et_menus_sans_balise_semantique_retires(self):
+        resultat = compteurs(analyser(
+            '<div id="maincontainer"><div class="site-nav"><a href="/">Boutique</a></div>'
+            '<h1>Savon</h1><p>Un savon doux.</p>'
+            '<div class="card"><p>Vignette</p><div class="card-footer">Voir la fiche</div></div>'
+            '<ol class="breadcrumb"><li>Accueil</li></ol>'
+            '<div id="footercontainer"><p>Livraison gratuite dès 45 €</p>'
+            '<p>Retours gratuits</p><p>4,8/5 (27 avis)</p></div></div>'
+        ))
+        self.assertEqual(resultat["texte"], "Savon | Un savon doux. | Vignette | Voir la fiche")
+        self.assertEqual((resultat["livraison"], resultat["retours"], resultat["avis"]),
+                         ("non", "non", "non"))
+
+    def test_classes_de_la_page_entiere_ignorees(self):
+        resultat = compteurs(analyser(
+            '<body class="navbar-is-fixed-top footer-sticky-1"><main class="footer-top-hidden">'
+            '<h2>Programme</h2><div id="main-nav-products-content"><p>Aide au logement.</p></div>'
+            '</main></body>'
+        ))
+        self.assertEqual(resultat["texte"], "Programme | Aide au logement.")
+
+    def test_bandeau_repete_ignore_pour_les_signaux_pas_pour_le_texte(self):
+        bandeau = "<div><p>Livraison gratuite dès 45 €</p><p>Retours gratuits sous 30 jours</p></div>"
+        pages = [analyser(f"<h1>Savon {i}</h1>{bandeau}") for i in range(4)]
+        pages += [analyser(f"<h1>Article {i}</h1><p>Texte</p>") for i in range(3)]
+        pages.append(analyser("<h1>Livraison</h1><p>Livraison en 48 h partout en France.</p>"))
+        gabarit = blocs_gabarit(pages)
+        self.assertEqual(gabarit, {"livraison gratuite dès 45 €", "retours gratuits sous 30 jours"})
+        fiche = compteurs(pages[0], gabarit=gabarit)
+        self.assertIn("Livraison gratuite dès 45 €", fiche["texte"])
+        self.assertEqual((fiche["livraison"], fiche["retours"]), ("non", "non"))
+        self.assertEqual(compteurs(pages[-1], gabarit=gabarit)["livraison"], "oui")
+        self.assertEqual(blocs_gabarit(pages[:4]), frozenset())  # trop peu de pages
 
 
 class TestRepetition(unittest.TestCase):

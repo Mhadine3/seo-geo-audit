@@ -14,13 +14,14 @@ from pathlib import Path
 
 from .__main__ import _positif
 from .client import DELAI_DEFAUT, REDIRECTIONS_MAX, TYPES_HTML, ClientPoli, CollecteErreur
-from .contenu import Page, analyser, blocs_repetes, compteurs
+from .contenu import Page, analyser, blocs_gabarit, blocs_repetes, compteurs
 from .decouverte import meme_site, normaliser
 
 COLONNES = [
     "url", "section", "statut_http", "erreur", "url_finale", "titre", "meta_description",
     "h1_nombre", "h1", "h2_nombre", "h2", "mots", "mots_code", "prix", "montants_nombre", "avis",
-    "cta_nombre", "cta", "livraison", "retours", "texte",
+    "cta_nombre", "cta", "livraison", "retours", "offre_principale", "offres_meme_niveau",
+    "offres_nombre", "texte",
 ]
 REFUS_MAX = 5  # refus ou pannes consécutifs avant de laisser le site tranquille
 
@@ -110,9 +111,10 @@ def collecter(
         pages.append(page)
 
     repetes = blocs_repetes((str(l["section"]), p) for l, p in zip(lignes, pages) if p)
+    gabarit = blocs_gabarit(p for p in pages if p)
     for ligne, page in zip(lignes, pages):
         if page:
-            ligne.update(compteurs(page, repetes))
+            ligne.update(compteurs(page, repetes, gabarit))
     return lignes, len(repetes)
 
 

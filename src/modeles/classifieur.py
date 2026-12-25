@@ -55,7 +55,10 @@ def textes(pages: pd.DataFrame) -> pd.Series:
 def _pipeline() -> Pipeline:
     return Pipeline([
         # Pas de stopwords retirés : « our », « you », « how » distinguent les types de page.
-        ("tfidf", TfidfVectorizer(analyzer=Analyseur(ConfigTfidf(langues=())), sublinear_tf=True)),
+        # Montants gardés : entrée du modèle inchangée par le nettoyage des mots-clés.
+        ("tfidf", TfidfVectorizer(
+            analyzer=Analyseur(ConfigTfidf(langues=(), retirer_prix=False)), sublinear_tf=True
+        )),
         ("regression", LogisticRegression(class_weight="balanced", max_iter=2000)),
     ])
 

@@ -58,6 +58,21 @@ class TestTfidf(unittest.TestCase):
         with self.assertRaises(ValueError):
             charger_stopwords("xx")
 
+    def test_montants_retires_des_mots_cles(self):
+        textes = {"p": "Savon argan 4,90 EUR. Lot à 13,50 € ou € 3,00, coffret 4.50EUR"}
+        termes = set(calculer_tfidf(textes, FR)["terme"])
+        self.assertEqual(termes, {"savon", "argan", "savon argan", "lot", "coffret"})
+        for fragment in ("eur", "90", "00", "50", "00 eur", "50 eur", "lot coffret"):
+            self.assertNotIn(fragment, termes)
+        avec_prix = ConfigTfidf(langues=("fr",), retirer_prix=False)
+        self.assertIn("90 eur", set(calculer_tfidf(textes, avec_prix)["terme"]))
+
+    def test_analyseur_enregistre_avant_l_option(self):
+        from src.extraction.tfidf import Analyseur
+        ancien = Analyseur(FR)
+        del ancien._retirer_prix  # état d'un objet sérialisé par une version précédente
+        self.assertIn("90 eur", ancien("savon 4,90 eur"))
+
     def test_corpus_sans_terme(self):
         self.assertTrue(calculer_tfidf({}).empty)
         self.assertTrue(calculer_tfidf({"p": "le la les"}, FR).empty)

@@ -12,6 +12,8 @@ import numpy as np
 import pandas as pd
 from sklearn.feature_extraction.text import CountVectorizer, TfidfTransformer
 
+from ..collecte.signaux import PRIX
+
 DOSSIER_STOPWORDS = Path(__file__).parent / "stopwords"
 # Un bigramme ne franchit ni un bloc (« | », écrit par l'étape 2) ni une fin de phrase.
 _FRONTIERE = re.compile(r"\s\|\s|[.!?;:…]\s")
@@ -26,6 +28,9 @@ class ConfigTfidf:
     stopwords_supplementaires: frozenset[str] = frozenset()
     ngrammes: tuple[int, int] = (1, 2)
     min_pages: int = 1  # un terme doit apparaître dans au moins N pages
+    # Montants (« 4,90 EUR », « € 3,00 ») retirés avant découpage : sinon « 90 eur » ou
+    # « 00 eur » deviennent des mots-clés. Le montant laisse une frontière de bloc.
+    retirer_prix: bool = True
 
 
 def _normaliser(texte: str) -> str:
@@ -55,8 +60,12 @@ class Analyseur:
             stop_words=sorted(mots_vides) or None,
             ngram_range=config.ngrammes,
         ).build_analyzer()
+        self._retirer_prix = config.retirer_prix
 
     def __call__(self, texte: str) -> list[str]:
+        # getattr : un modèle enregistré avant cette option n'a pas l'attribut (prix gardés).
+        if getattr(self, "_retirer_prix", False):
+            texte = PRIX.sub(" | ", texte)
         return [t for phrase in _FRONTIERE.split(texte) for t in self._phrase(phrase)]
 
 

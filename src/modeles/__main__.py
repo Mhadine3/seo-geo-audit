@@ -65,9 +65,11 @@ def _rapport(corpus: pd.DataFrame) -> tuple[str, object]:
     hors_accueil = test[test["reference"] != "accueil"]
     sans_accueil = evaluer(hors_accueil["reference"], predit[hors_accueil.index])
     majoritaire = etiquetees["regle"].mode()[0]
+    # Même base que le chiffre principal : hors accueil. La somme des pages par voie de
+    # décision fait donc len(hors_accueil), pas len(test).
     par_source = {
-        source: evaluer(test.loc[lignes, "reference"], predit[lignes])
-        for source, lignes in classement.groupby("source").groups.items()
+        source: evaluer(hors_accueil.loc[lignes, "reference"], predit[lignes])
+        for source, lignes in classement.loc[hors_accueil.index].groupby("source").groups.items()
     }
     temoin = entrainer(entrainement, "reference").best_estimator_
     plafond = evaluer(hors_accueil["reference"], predire(temoin, hors_accueil)["type"])
@@ -105,9 +107,12 @@ def _rapport(corpus: pd.DataFrame) -> tuple[str, object]:
         "",
         "## Détail",
         "",
+        f"Hors accueil, {len(hors_accueil)} pages : chaque page est décidée par une seule voie.",
+        "",
         "| Mesure | Résultat |",
         "|---|---|",
-        *(f"| Décidé par : {source or 'aucun (page sans texte ni règle)'} | {_part(e.justes, e.total)} |"
+        *(f"| Décidé par : {source or 'aucun (page sans texte ni règle)'}, hors accueil "
+          f"| {_part(e.justes, e.total)} |"
           for source, e in par_source.items()),
         "| Témoin, hors accueil : modèle seul entraîné sur les annotations "
         f"| {_part(plafond.justes, plafond.total)} |",

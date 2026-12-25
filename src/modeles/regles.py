@@ -8,16 +8,20 @@ première qui s'applique l'emporte. Aucune ne s'applique : la page n'est PAS ét
   1. accueil    URL racine, avec ou sans langue (/, /fr/, /index.html), sans paramètre
                 (hors suivi publicitaire : utm_*, gclid, srsltid...).
   2. autre      Dossier de forum, de documentation ou page utilitaire (contact, mentions
-                légales, CGV, compte, panier...).
+                légales, CGV, compte, panier...). Le nom de la page est aussi découpé (tirets,
+                majuscules, identifiant numérique, extension) : un nom fait uniquement de mots
+                utilitaires (/PBUserLogin.asp, /panier, /error-404, /sign-up) est « autre ».
   3. produit    a) dossier produit suivi d'un nom (/products/x, /p/x, /dp/x)
                    ET (un prix OU un bouton d'achat) ;
                 b) ou, quelle que soit l'URL sauf dossier de catégorie, éditorial ou service :
-                   bouton d'achat ET prix ET au plus MONTANTS_PRODUIT_MAX montants affichés.
+                   une offre principale (le bloc du H1 porte un prix et une action d'achat),
+                   même entourée de suggestions.
   4. catégorie  a) dossier de catégorie (/collections/x, /category/x, /c/x) ;
                 b) ou index d'un dossier éditorial ou produit (/blog/, /news, /products) ;
-                c) ou au moins MONTANTS_CATEGORIE_MIN montants, avec au plus
-                   MOTS_PAR_MONTANT_MAX mots par montant (une grille de prix, pas un article),
-                   hors dossier éditorial.
+                c) ou, sans offre principale, au moins OFFRES_CATEGORIE_MIN offres au même
+                   niveau (nom + prix + accès à l'achat), avec au plus MOTS_PAR_OFFRE_MAX mots
+                   par offre (une grille, pas un article qui cite des produits), hors dossier
+                   éditorial ou service. Les montants seuls ne décident plus.
   5. éditorial  Dossier éditorial (/blog/x) ou date (/2025/03/) dans l'URL
                 ET au moins MOTS_EDITORIAL_MIN mots ET aucun bouton d'achat.
   6. service    Jamais avec un bouton d'achat, et :
@@ -37,11 +41,12 @@ import re
 from collections.abc import Mapping
 from urllib.parse import unquote, urlsplit
 
+from ..collecte.signaux import ACHAT
+
 TYPES = ("produit", "catégorie", "éditorial", "accueil", "service", "autre")
 
-MONTANTS_PRODUIT_MAX = 10
-MONTANTS_CATEGORIE_MIN = 15
-MOTS_PAR_MONTANT_MAX = 40
+OFFRES_CATEGORIE_MIN = 2
+MOTS_PAR_OFFRE_MAX = 100
 MOTS_EDITORIAL_MIN = 300
 MOTS_NOM_SERVICE_MAX = 5
 MOTS_SERVICE_MAX = 1500
@@ -57,6 +62,17 @@ _UTILITAIRE = frozenset(  # en dernière position seulement : /terms/d/x est un 
     "mon-compte compte cart panier checkout privacy privacy-policy terms legal cgv cgu "
     "mentions-legales politique-de-confidentialite cookies".split()
 )
+# Nom de page utilitaire : tous ses mots dans _MOTS_UTILITAIRES, dont au moins un de _CLES_UTILITAIRES.
+_CLES_UTILITAIRES = frozenset(
+    "login logon signin connexion connecter identification account compte register registration "
+    "signup inscription inscrire subscribe newsletter cart panier basket checkout shoppingcart "
+    "error erreur errors 404 500 notfound introuvable".split()
+)
+_MOTS_UTILITAIRES = _CLES_UTILITAIRES | frozenset(
+    "sign up in out log user users member membre client mon my your votre se shopping page not found "
+    "browser create creer new nouveau".split()
+)
+_DECOUPE_NOM = re.compile(r"[A-Z]+(?=[A-Z][a-z])|[A-Z]?[a-z]+|[A-Z]+|\d+")
 _PRODUIT = frozenset("product products produit produits p dp item itm".split())
 _CATEGORIE = frozenset(
     "collection collections category categories categorie catégorie product-category "
@@ -78,9 +94,6 @@ _PRISE_DE_CONTACT = re.compile(
     r"contact|quote|demo|devis|get started|start (?:your |a )?(?:free )?trial|free trial|request"
     r"|schedule|talk to|sign up|book (?:a|an|now|your)|rendez-vous|inscri", re.I
 )
-_ACHAT = re.compile(
-    r"ajoute[rz]? au panier|achete[rz]|achète|add to (?:cart|bag|basket)|buy (?:now|it now)", re.I
-)
 _SUIVI = re.compile(r"(?:utm_\w+|gclid|fbclid|msclkid|srsltid)=")
 _LOCALE = re.compile(r"[a-z]{2}([-_][a-z]{2})?", re.I)
 _EXTENSION = re.compile(r"\.(?:html?|php|aspx?|jsp)$")
@@ -94,6 +107,20 @@ def _segments(url: str) -> list[str]:
     return segments[1:] if segments and _LOCALE.fullmatch(segments[0]) else segments
 
 
+def nom_utilitaire(url: str) -> bool:
+    """Nom de page fait uniquement de mots utilitaires : /PBShoppingCart.asp, /mon-compte."""
+    chemin = [s for s in unquote(urlsplit(url).path).split("/") if s]
+    if not chemin:
+        return False
+    nom = _EXTENSION.sub("", chemin[-1].lower() if chemin[-1].isupper() else chemin[-1])
+    mots = [m.lower() for m in _DECOUPE_NOM.findall(nom)]
+    mots = [m for m in mots if len(m) > 2 or m in _MOTS_UTILITAIRES]
+    if mots and mots[0].isdecimal() and len(mots) > 1:
+        mots = mots[1:]  # identifiant en tête : /12-panier
+    cles = _CLES_UTILITAIRES & {*mots, "".join(mots)}  # « sign-up » -> signup
+    return bool(mots) and set(mots) <= _MOTS_UTILITAIRES and bool(cles)
+
+
 def est_accueil(url: str) -> bool:
     segments = _segments(url)
     parametres = [p for p in urlsplit(url).query.split("&") if p and not _SUIVI.match(p)]
@@ -105,25 +132,27 @@ def etiqueter(page: Mapping[str, str]) -> str | None:
     segments = _segments(page["url"])
     dossiers = set(segments[:-1])  # suivis d'autre chose
     dernier = segments[-1] if segments else ""
-    mots, montants = int(page["mots"]), int(page["montants_nombre"])
+    mots = int(page["mots"])
     prix = page["prix"] == "oui"
-    achat = bool(_ACHAT.search(page["cta"]))
+    achat = bool(ACHAT.search(page["cta"]))
+    principale = page.get("offre_principale") == "oui"
+    meme_niveau = int(page.get("offres_meme_niveau") or 0)
 
     if est_accueil(page["url"]):
         return "accueil"
     sujet_discourse = "t" in dossiers and dernier.isdecimal()  # /t/titre-du-sujet/1234
-    if _AUTRE & set(segments) or dernier in _UTILITAIRE or sujet_discourse:
+    if _AUTRE & set(segments) or dernier in _UTILITAIRE or sujet_discourse or nom_utilitaire(page["url"]):
         return "autre"
     if dossiers & _PRODUIT and (prix or achat):
         return "produit"
     autre_dossier = set(segments) & (_CATEGORIE | _EDITORIAL | _SERVICE)
-    if achat and prix and montants <= MONTANTS_PRODUIT_MAX and not autre_dossier:
+    if principale and not autre_dossier:
         return "produit"
     if set(segments) & _CATEGORIE or dernier in _EDITORIAL | _PRODUIT:
         return "catégorie"
     editorial = dossiers & _EDITORIAL or any(_ANNEE.fullmatch(s) for s in segments[:-1])
-    grille = montants >= MONTANTS_CATEGORIE_MIN and mots <= MOTS_PAR_MONTANT_MAX * montants
-    if grille and not editorial:
+    grille = meme_niveau >= OFFRES_CATEGORIE_MIN and mots <= MOTS_PAR_OFFRE_MAX * meme_niveau
+    if grille and not principale and not editorial and not set(segments) & _SERVICE:
         return "catégorie"
     if editorial and mots >= MOTS_EDITORIAL_MIN and not achat:
         return "éditorial"

@@ -9,9 +9,15 @@ _I = re.IGNORECASE
 _NOMBRE = r"\d{1,3}(?:[ .,\u00a0\u202f]\d{3})+(?:[.,]\d{1,2})?|\d+(?:[.,]\d{1,2})?"
 _PAS_UN_PRIX = r"(?!\d|[.,]\d|\s?(?:k|m|md|bn?|millions?|milliards?|billions?)\b)"  # 5 M€, $2bn
 PRIX = re.compile(
-    rf"(?<![\w.,$])(?:[$£€](?:{_NOMBRE}){_PAS_UN_PRIX}"
-    rf"|(?:{_NOMBRE})\s?(?:€(?:\d{{2}}\b)?|£|\$(?!\w)|(?:euros?|eur|usd|gbp|chf|mad|dhs?)\b))",
+    rf"(?<![\w.,$])(?:[$£€][\s  ]?(?:{_NOMBRE}){_PAS_UN_PRIX}"  # € 3,00 ou €3,00
+    rf"|(?:{_NOMBRE})[\s  ]?"  # 3,00 € ou 4.50EUR
+    rf"(?:€(?:\d{{2}}\b)?|£|\$(?!\w)|(?:euros?|eur|usd|gbp|chf|mad|dhs?)\b))",
     _I,
+)
+
+# Action d'achat : libellé d'un bouton ou d'un lien (« Ajouter au panier », « Acheter »).
+ACHAT = re.compile(
+    r"ajoute[rz]? au panier|achete[rz]|achète|add to (?:cart|bag|basket)|buy (?:now|it now)", _I
 )
 
 AVIS = re.compile(

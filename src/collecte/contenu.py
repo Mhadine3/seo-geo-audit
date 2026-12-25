@@ -15,12 +15,15 @@ from dataclasses import dataclass
 from bs4 import BeautifulSoup, Tag
 
 from .signaux import (
-    APPEL_ACTION, APPEL_ACTION_MOTS_MAX, AVIS, LIVRAISON, PRIX, RETOURS,
+    ACHAT, APPEL_ACTION, APPEL_ACTION_MOTS_MAX, AVIS, LIVRAISON, PRIX, RETOURS,
 )
 
 SEPARATEUR = " | "  # entre blocs de texte ou titres, dans une cellule du CSV
 PART_REPETITION = 0.8  # part des pages (moyenne des sections) à partir de laquelle on retire
 PAGES_MIN_REPETITION = 5  # en dessous, trop peu de pages pour parler de répétition
+# Signaux livraison, retours, avis : un bloc présent sur au moins cette part des pages du site
+# est un bandeau de gabarit (réassurance), pas une information propre à la page.
+PART_GABARIT_SIGNAUX = 0.5
 
 _MOT = re.compile(r"\d+(?:[.,]\d+)+|\w+(?:['’-]\w+)*")
 _INVISIBLES = ["title", "script", "style", "noscript", "template", "svg", "iframe", "head", "select"]
@@ -28,6 +31,20 @@ _NAVIGATION = (
     "nav, footer, dialog, [role=navigation], [role=contentinfo], [role=search], "
     "[role=dialog], [role=alertdialog], [aria-modal=true]"
 )
+# Pied de page et navigation sans balise sémantique, reconnus par leur id ou une de leurs
+# classes : « footer », « site-footer », « footercontainer », « navbar », « breadcrumb »...
+# « card-footer » ou « modal-footer » (pied d'une vignette ou d'une fenêtre) ne sont pas visés,
+# ni <html>, <body>, <main>, <article> : leurs classes décrivent la page (« navbar-is-fixed-top »).
+_PIED_OU_NAVIGATION = re.compile(
+    r"^(?:(?:site|page|main|global)[-_]?)?footer"
+    r"|^(?:(?:site|main|top|primary|global)[-_]?)?(?:nav|navbar|navigation)"
+    r"(?:[-_]?(?:container|wrapper|wrap|inner|menu|bar|links))?$"
+    r"|^(?:breadcrumbs?|fil[-_]?d?[-_]?ariane)$",
+    re.I,
+)
+_JAMAIS_RETIRES = ("html", "body", "main", "article")
+_ACTIONS = "a, button, [role=button], input[type=submit], input[type=button]"
+_LETTRE = re.compile(r"[^\W\d_]")
 _FRONTIERES = [
     "address", "article", "aside", "blockquote", "br", "button", "caption", "dd", "details",
     "div", "dl", "dt", "fieldset", "figcaption", "figure", "footer", "form", "h1", "h2", "h3",
@@ -49,6 +66,9 @@ class Page:
     appels_action: list[str]
     prix_structure: bool  # prix déclaré dans les métadonnées (schema.org, Open Graph)
     avis_structures: bool  # avis déclarés dans les métadonnées schema.org
+    offre_principale: bool = False  # bloc qui porte le H1, un prix et une action d'achat
+    offres_meme_niveau: int = 0  # plus grand groupe d'offres identiques au même niveau
+    offres_nombre: int = 0  # offres distinctes : principale comprise
 
 
 def _espaces(texte: str) -> str:
@@ -69,6 +89,71 @@ def _texte_titre(balise: Tag) -> str:
     """Texte d'un H1/H2 ; à défaut, l'attribut alt de son image (logo)."""
     texte = _espaces(balise.get_text(" "))
     return texte or _espaces(" ".join(i.get("alt") or "" for i in balise.find_all("img")))
+
+
+def _libelle(element: Tag) -> str:
+    return _espaces(str(element.get("value") or "") if element.name == "input" else element.get_text(" "))
+
+
+def _contenant(element: Tag, condition) -> Tag | None:
+    """Plus petit ancêtre de `element` (lui compris) qui remplit `condition`, hors <body>."""
+    for candidat in (element, *element.parents):
+        if candidat.name in ("body", "html", "[document]"):
+            return None
+        if isinstance(candidat, Tag) and condition(candidat):
+            return candidat
+    return None
+
+
+def _a_un_prix(element: Tag) -> bool:
+    return bool(PRIX.search(element.get_text(" ")))
+
+
+def _a_un_nom(element: Tag) -> bool:
+    """Lien nommé (texte ou image avec alt) ou bouton d'achat : de quoi aller vers l'offre."""
+    for lien in element.select("a[href]"):
+        if _LETTRE.search(lien.get_text(" ")) or any(i.get("alt") for i in lien.find_all("img")):
+            return True
+    return any(ACHAT.search(_libelle(e)) for e in element.select(_ACTIONS))
+
+
+def _les_plus_internes(elements: list[Tag]) -> list[Tag]:
+    uniques = list({id(e): e for e in elements}.values())
+    return [e for e in uniques if not any(a is not e and e in a.descendants for a in uniques)]
+
+
+def _offres(soupe: BeautifulSoup) -> tuple[bool, int, int]:
+    """(offre principale, plus grand groupe d'offres au même niveau, nombre d'offres).
+
+    Offre : nom + prix + accès à l'achat (bouton d'achat, ou lien vers la fiche dans une
+    vignette). L'offre principale est le plus petit bloc qui contient une action d'achat et un
+    prix, et qui porte un des H1 de la page (le premier H1 peut être celui d'un menu mobile). Les autres offres sont des vignettes : plus petit bloc
+    autour d'un prix (ou d'une action d'achat) qui contient aussi un nom. Deux vignettes sont
+    au même niveau si elles ont la même balise, les mêmes classes et la même profondeur.
+    """
+    titres = soupe.find_all("h1")
+    achats = [
+        c for e in soupe.select(_ACTIONS) if ACHAT.search(_libelle(e))
+        if (c := _contenant(e, _a_un_prix)) is not None
+    ]
+    principale = next(
+        (c for c in _les_plus_internes(achats) if any(t in c.descendants for t in titres)), None
+    )
+    hors_principale = [
+        e for e in [*soupe.find_all(string=PRIX), *(a for a in achats)]
+        if principale is None or (e is not principale and e not in principale.descendants)
+    ]
+    vignettes = _les_plus_internes([
+        c for e in hors_principale
+        if (c := _contenant(e.parent if not isinstance(e, Tag) else e,
+                            lambda t: _a_un_nom(t) and _a_un_prix(t))) is not None
+        and (principale is None or (c not in principale.descendants and principale not in c.descendants
+                                    and c is not principale))
+    ])
+    groupes = Counter(
+        (v.name, tuple(sorted(v.get("class") or [])), sum(1 for _ in v.parents)) for v in vignettes
+    )
+    return principale is not None, max(groupes.values(), default=0), len(vignettes) + (principale is not None)
 
 
 def _blocs(soupe: BeautifulSoup) -> list[str]:
@@ -118,6 +203,12 @@ def analyser(html: bytes | str, encodage: str | None = None) -> Page:
         or re.search(r"display\s*:\s*none|visibility\s*:\s*hidden", str(e.get("style") or ""), re.I)
     )
     _retirer(soupe.select(_NAVIGATION))
+    _retirer(
+        e for e in soupe.find_all(True)
+        if e.name not in _JAMAIS_RETIRES
+        and any(_PIED_OU_NAVIGATION.search(v) for v in [str(e.get("id") or ""), *(e.get("class") or [])])
+        and not e.find("h1")
+    )
     h1 = [_texte_titre(b) for b in soupe.find_all("h1")]
     h2 = [_texte_titre(b) for b in soupe.find_all("h2")]
     # Bandeau et colonnes du site ; un <header> qui porte le H1 fait partie du contenu.
@@ -128,8 +219,8 @@ def analyser(html: bytes | str, encodage: str | None = None) -> Page:
 
     # 3. Boutons et liens d'action.
     appels = []
-    for e in soupe.select("a, button, [role=button], input[type=submit], input[type=button]"):
-        libelle = _espaces(str(e.get("value") or "") if e.name == "input" else e.get_text(" "))
+    for e in soupe.select(_ACTIONS):
+        libelle = _libelle(e)
         if APPEL_ACTION.match(libelle) and len(_MOT.findall(libelle)) <= APPEL_ACTION_MOTS_MAX:
             appels.append(libelle)
 
@@ -142,7 +233,10 @@ def analyser(html: bytes | str, encodage: str | None = None) -> Page:
             e.insert_before(_COUPURE)
             e.decompose()
 
-    # 5. Texte découpé en blocs.
+    # 5. Offres produit, comptées hors code (« $20 » dans un <pre> n'est pas un prix).
+    offre_principale, offres_meme_niveau, offres_nombre = _offres(soupe)
+
+    # 6. Texte découpé en blocs.
     for e in soupe.find_all(_FRONTIERES):
         e.insert_before(_COUPURE)
         e.insert_after(_COUPURE)
@@ -151,7 +245,7 @@ def analyser(html: bytes | str, encodage: str | None = None) -> Page:
             lien.insert_after(" ")  # deux liens collés dans le HTML sont deux mots
     return Page(
         titre_texte, meta_texte, h1, h2, _blocs(soupe), mots_code, appels,
-        prix_structure, avis_structures,
+        prix_structure, avis_structures, offre_principale, offres_meme_niveau, offres_nombre,
     )
 
 
@@ -176,13 +270,33 @@ def blocs_repetes(pages: Iterable[tuple[str, Page]]) -> frozenset[str]:
     )
 
 
+def blocs_gabarit(pages: Iterable[Page], part: float = PART_GABARIT_SIGNAUX) -> frozenset[str]:
+    """Blocs présents sur au moins `part` des pages du site, toutes sections confondues.
+
+    Ils restent dans le texte (un bloc commun aux fiches peut décrire l'offre), mais ne
+    comptent pas pour les signaux livraison, retours et avis : ceux-ci doivent venir du corps
+    propre à la page, pas d'un bandeau de réassurance répété.
+    """
+    pages = list(pages)
+    if len(pages) < PAGES_MIN_REPETITION:
+        return frozenset()
+    presences = Counter(cle for page in pages for cle in {_cle(b) for b in page.blocs})
+    return frozenset(cle for cle, n in presences.items() if n / len(pages) >= part)
+
+
 def _oui_non(valeur: object) -> str:
     return "oui" if valeur else "non"
 
 
-def compteurs(page: Page, repetes: frozenset[str] = frozenset()) -> dict[str, str | int]:
-    """Colonnes de contenu du CSV pour une page, une fois les blocs répétés retirés."""
+def compteurs(
+    page: Page, repetes: frozenset[str] = frozenset(), gabarit: frozenset[str] = frozenset()
+) -> dict[str, str | int]:
+    """Colonnes de contenu du CSV pour une page, une fois les blocs répétés retirés.
+
+    `gabarit` (voir `blocs_gabarit`) : blocs ignorés pour les signaux livraison, retours, avis.
+    """
     blocs = [b for b in page.blocs if _cle(b) not in repetes]
+    propres = [b for b in blocs if _cle(b) not in gabarit]
     appels = [a for a in page.appels_action if _cle(a) not in repetes]
     montants = sum(len(PRIX.findall(b)) for b in blocs)
     return {
@@ -196,10 +310,13 @@ def compteurs(page: Page, repetes: frozenset[str] = frozenset()) -> dict[str, st
         "mots_code": page.mots_code,
         "prix": _oui_non(montants or page.prix_structure),
         "montants_nombre": montants,
-        "avis": _oui_non(page.avis_structures or any(map(AVIS.search, blocs))),
+        "avis": _oui_non(page.avis_structures or any(map(AVIS.search, propres))),
         "cta_nombre": len(appels),
         "cta": SEPARATEUR.join(dict.fromkeys(appels)),
-        "livraison": _oui_non(any(map(LIVRAISON.search, blocs))),
-        "retours": _oui_non(any(map(RETOURS.search, blocs))),
+        "livraison": _oui_non(any(map(LIVRAISON.search, propres))),
+        "retours": _oui_non(any(map(RETOURS.search, propres))),
+        "offre_principale": _oui_non(page.offre_principale),
+        "offres_meme_niveau": page.offres_meme_niveau,
+        "offres_nombre": page.offres_nombre,
         "texte": SEPARATEUR.join(blocs),
     }

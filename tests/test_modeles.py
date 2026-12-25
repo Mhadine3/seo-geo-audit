@@ -40,14 +40,34 @@ class TestRegles(unittest.TestCase):
             ("autre", page("https://x.fr/contact")),
             ("autre", page("https://x.fr/docs/installer")),
             ("autre", page("https://x.fr/t/mon-sujet/1234")),
+            # pages utilitaires : connexion, panier, erreur, inscription, nom découpé
+            ("autre", page("https://x.fr/PBUserLogin.asp?CCode=33")),
+            ("autre", page("https://x.fr/PBShoppingCart.asp?PBMInit=1", montants=1)),
+            ("autre", page("https://x.fr/BrowserError.asp?ErrCode=2")),
+            ("autre", page("https://x.fr/fr/12-panier")),
+            ("autre", page("https://x.fr/connexion")),
+            ("autre", page("https://x.fr/mon-compte/inscription")),
+            ("autre", page("https://x.fr/sign-up")),
+            ("autre", page("https://x.fr/error-404")),
+            (None, page("https://x.fr/panier-osier-tresse")),  # un produit nommé « panier »
             ("produit", page("https://x.fr/products/savon", montants=1)),
             ("produit", page("https://x.fr/collections/bain/products/savon", montants=1)),
-            ("produit", page("https://x.fr/savon-noir", montants=2, cta=achat)),
+            ("produit", page("https://x.fr/savon-noir", montants=2, cta=achat, offre_principale="oui")),
+            # une offre principale reste un produit, même entourée de suggestions
+            ("produit", page("https://x.fr/fr/gamme/731-savon.html", mots=250, montants=19,
+                             offre_principale="oui", offres_meme_niveau="18")),
+            (None, page("https://x.fr/savon-noir", montants=2, cta=achat)),  # pas d'offre principale
             (None, page("https://x.fr/products/logiciel")),  # ni prix ni bouton d'achat
             ("catégorie", page("https://x.fr/collections/bain", montants=30, cta=achat)),
             ("catégorie", page("https://x.fr/blog")),
-            ("catégorie", page("https://x.fr/savons", mots=400, montants=20)),
-            (None, page("https://x.fr/guide-des-prix", mots=4000, montants=20)),
+            ("catégorie", page("https://x.fr/savons-c102x35", mots=480, montants=9, cta=achat,
+                               offres_meme_niveau="9")),
+            ("catégorie", page("https://x.fr/maison", mots=150, montants=2, offres_meme_niveau="2")),
+            (None, page("https://x.fr/savons", mots=400, montants=20)),  # montants seuls
+            (None, page("https://x.fr/guide-des-prix", mots=4000, montants=20, offres_meme_niveau="3")),
+            (None, page("https://x.fr/maison", mots=150, montants=1, offres_meme_niveau="1")),
+            (None, page("https://x.fr/services/abonnements", mots=150, montants=3,
+                        offres_meme_niveau="3", cta=achat)),
             ("éditorial", page("https://x.fr/blog/choisir-son-savon")),
             ("éditorial", page("https://x.fr/2025/03/savon.html")),
             (None, page("https://x.fr/blog/court", mots=50)),
