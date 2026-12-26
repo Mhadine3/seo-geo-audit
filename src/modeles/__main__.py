@@ -25,6 +25,7 @@ from .classifieur import (
     separer, separer_fr, textes,
 )
 from .corpus import convertir, telecharger
+from .familles import FAMILLES, INDETERMINEE, contexte_site, famille
 from .regles import TYPES
 
 CORPUS = Path("data/corpus_wcxb.csv")
@@ -36,6 +37,7 @@ RAPPORT_FR = Path("data/evaluation_type_page_fr.md")
 COLONNES = ["type_de_page", "type_source", "type_confiance", "type_langue", "type_modele",
             "type_langue_repli"]
 _ANCIENNES = ["type_regle"]
+FAMILLES_COLONNES = ["famille", "famille_source"]  # calculées après les types : `predire` les retire
 
 
 def _lire(chemin: Path) -> pd.DataFrame:
@@ -199,7 +201,7 @@ def _predire(contenu: Path) -> int:
     if "fr" not in modeles:
         print(f"Modèle français absent ({MODELE_FR}) : toutes les pages vont au modèle anglais.")
 
-    site = _lire(contenu).drop(columns=COLONNES + _ANCIENNES, errors="ignore")
+    site = _lire(contenu).drop(columns=COLONNES + _ANCIENNES + FAMILLES_COLONNES, errors="ignore")
     analysees = site[site["mots"] != ""]
     inventaire = contenu.with_name(f"inventaire_{contenu.stem.removeprefix('contenu_')}.csv")
     try:  # sitemap d'origine de chaque URL ; la colonne n'est pas ajoutée au contenu
@@ -244,6 +246,38 @@ def _predire(contenu: Path) -> int:
     return 0
 
 
+def _familles(contenu: Path) -> int:
+    """Ajoute `famille` et `famille_source` (types inchangés) ; lit l'inventaire voisin."""
+    site = _lire(contenu).drop(columns=FAMILLES_COLONNES, errors="ignore")
+    if "type_de_page" not in site.columns:
+        print(f"{contenu} : lancer d'abord `python -m src.modeles predire`.", file=sys.stderr)
+        return 1
+    inventaire = contenu.with_name(f"inventaire_{contenu.stem.removeprefix('contenu_')}.csv")
+    origines, urls = pd.Series(dtype=str), list(site["url"])
+    try:
+        liste = _lire(inventaire)
+        origines, urls = liste.drop_duplicates("url").set_index("url")["sitemap_origine"], list(liste["url"])
+    except (OSError, KeyError):
+        print(f"Inventaire ou colonne sitemap_origine absents ({inventaire}) : "
+              "structure du sitemap non utilisée, CMS lu sur les pages du contenu.")
+    contexte = contexte_site(urls)
+    analysees = site["mots"] != ""
+    ajouts = pd.DataFrame("", index=site.index, columns=FAMILLES_COLONNES)  # vide = page non analysée
+    for ligne in site.index[analysees]:
+        page = {**site.loc[ligne].to_dict(), "sitemap_origine": origines.get(site.at[ligne, "url"], "")}
+        ajouts.loc[ligne] = famille(page, contexte)
+    provisoire = contenu.with_name(contenu.name + ".tmp")
+    pd.concat([site, ajouts], axis=1).to_csv(provisoire, index=False, encoding="utf-8")
+    provisoire.replace(contenu)
+    n = int(analysees.sum())
+    print(f"Familles : {n} pages analysées" + (" (site PrestaShop)" if contexte["prestashop"] else ""))
+    for nom in (*FAMILLES, INDETERMINEE):
+        print(f"  {int((ajouts['famille'] == nom).sum()):>6}  {nom}")
+    for source, nombre in ajouts.loc[analysees, "famille_source"].value_counts().items():
+        print(f"  {nombre:>6}  source : {source or 'aucune'}")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="python -m src.modeles", description="Classifieur de type de page."
@@ -260,6 +294,8 @@ def main(argv: list[str] | None = None) -> int:
     entrainement.add_argument("--sortie", type=Path, help=f"défaut : {MODELE} ou {MODELE_FR}")
     prediction = actions.add_parser("predire", help="ajoute le type de page au CSV d'un site")
     prediction.add_argument("--contenu", type=Path, required=True, help="CSV de l'étape 2")
+    quatre = actions.add_parser("familles", help="ajoute famille et famille_source au CSV d'un site")
+    quatre.add_argument("--contenu", type=Path, required=True, help="CSV de l'étape 2, déjà passé par predire")
     args = parser.parse_args(argv)
 
     if args.action == "corpus":
@@ -274,7 +310,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.action == "entrainer":
         return _entrainer(args.langue, args.corpus, args.sortie)
     try:
-        return _predire(args.contenu)
+        return _familles(args.contenu) if args.action == "familles" else _predire(args.contenu)
     except (OSError, KeyError) as erreur:
         parser.error(f"contenu illisible : {erreur}")
 

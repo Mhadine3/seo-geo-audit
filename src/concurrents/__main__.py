@@ -174,6 +174,8 @@ def analyser_site(
         remarques.append("étape 3 : aucun mot-clé")
     if etape_4.main(["predire", "--contenu", str(contenu)]):
         remarques.append("étape 4 : type de page non ajouté")
+    elif etape_4.main(["familles", "--contenu", str(contenu)]):
+        remarques.append("étape 4 : familles non ajoutées")
     # Un site coupé en route, ou dont l'inventaire est incomplet, n'est jamais « collecté ».
     causes = []
     if non_visitees:

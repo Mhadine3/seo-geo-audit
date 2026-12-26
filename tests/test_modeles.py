@@ -22,7 +22,8 @@ from src.modeles.classifieur import (
 from src.modeles import langue
 from src.modeles import regles
 from src.modeles.regles import etiqueter
-from src.modeles.sitemaps import type_declare
+from src.modeles.familles import contexte_site, famille
+from src.modeles.sitemaps import structure_declaree, type_declare
 
 FRANCAIS = ("Notre savon artisanal est fabriqué à la main dans notre atelier avec des huiles "
             "végétales, du beurre de karité et du lait d'ânesse. Il nettoie la peau en douceur, "
@@ -287,6 +288,118 @@ class TestTypeDeclareParLeSitemap(unittest.TestCase):
                 self.assertEqual(cli.main(["predire", "--contenu", str(contenu_seul)]), 0)
             self.assertIn("absents", sortie.getvalue())
             self.assertEqual(list(cli._lire(contenu_seul)["type_source"]), ["règle", "règle", ""])
+
+
+def fiche(url, type_page, source, sitemap=""):
+    return {"url": url, "type_de_page": type_page, "type_source": source, "sitemap_origine": sitemap}
+
+
+class TestFamilles(unittest.TestCase):
+    """Étape 005 : quatre familles sans le modèle ; une page que rien de sûr ne classe est indéterminée."""
+    SANS_CMS = {"prestashop": False}
+    PRESTASHOP = {"prestashop": True}
+
+    def test_une_page_par_ligne_du_tableau_dans_l_ordre_des_priorites(self):  # test 1
+        cas = [
+            # 1. le type déclaré par le sitemap, même sous /blog/
+            (fiche("https://x.fr/shop/a/savon/", "produit", "sitemap"), ("produit", "sitemap")),
+            (fiche("https://x.fr/blog/a", "catégorie", "sitemap"), ("catégorie", "sitemap")),
+            # 2. /blog ou /blogs, ou category-sitemap : éditorial, même si une règle dit autre chose
+            (fiche("https://x.fr/blog/x", "autre", "règle"), ("éditorial", "structure")),
+            (fiche("https://x.fr/fr/blogs/news/x", "produit", "modèle"), ("éditorial", "structure")),
+            (fiche("https://x.fr/a", "produit", "modèle", "https://x.fr/category-sitemap.xml"), ("éditorial", "structure")),
+            # 3. la règle : trois types gardés, service, autre et accueil réunis en information
+            (fiche("https://x.fr/p/a", "produit", "règle"), ("produit", "règle")),
+            (fiche("https://x.fr/c/a", "catégorie", "règle"), ("catégorie", "règle")),
+            (fiche("https://x.fr/n/a", "éditorial", "règle"), ("éditorial", "règle")),
+            (fiche("https://x.fr/contact", "autre", "règle"), ("information", "règle")),
+            (fiche("https://x.fr/services/a", "service", "règle"), ("information", "règle")),
+            (fiche("https://x.fr/", "accueil", "règle"), ("information", "règle")),
+            (fiche("https://x.fr/pages/a", "autre", "règle"), ("information", "règle")),  # règle avant structure
+            # 4. structure : information
+            (fiche("https://x.fr/a", "produit", "modèle", "https://x.fr/page-sitemap.xml"), ("information", "structure")),
+            (fiche("https://x.fr/a", "produit", "modèle", "https://x.fr/wp-sitemap-posts-page-1.xml"), ("information", "structure")),
+            (fiche("https://x.fr/a", "produit", "modèle", "https://x.fr/sitemap_pages_1.xml"), ("information", "structure")),
+            (fiche("https://x.fr/pages/a-propos", "produit", "modèle"), ("information", "structure")),
+            (fiche("https://x.fr/policies/privacy", "catégorie", "modèle"), ("information", "structure")),
+            (fiche("https://x.fr/search", "catégorie", "modèle"), ("information", "structure")),
+            (fiche("https://x.fr/content/3-conditions-generales", "produit", "modèle"), ("information", "structure")),
+            # 6. suffixes PowerBoutique
+            (fiche("https://x.fr/savon-noir-c2x123", "autre", "modèle"), ("produit", "structure")),
+            (fiche("https://x.fr/savons-c102x45", "autre", "modèle"), ("catégorie", "structure")),
+            (fiche("https://x.fr/conseils-c1200x7", "autre", "modèle"), ("éditorial", "structure")),
+            # 7. rien de sûr
+            (fiche("https://x.fr/a", "produit", "modèle"), ("indéterminée", "")),
+        ]
+        for page, attendu in cas:
+            self.assertEqual(famille(page, self.SANS_CMS), attendu, page)
+        self.assertEqual(famille(fiche("https://x.fr/12-coffrets", "produit", "modèle"), self.PRESTASHOP),
+                         ("catégorie", "structure"))  # 5.
+
+    def test_adresse_prestashop_seulement_sur_un_site_prestashop(self):  # test 2
+        livraison = fiche("https://x.fr/1-livraison", "produit", "modèle")
+        pretashop = [f"https://x.fr/cat/{i}-nom.html" for i in range(20)]
+        self.assertEqual(famille(livraison, contexte_site(pretashop)), ("catégorie", "structure"))
+        self.assertEqual(famille(livraison, contexte_site(pretashop[:19])), ("indéterminée", ""))
+        self.assertEqual(famille(livraison, contexte_site(["https://x.fr/", "https://x.fr/1-livraison"])),
+                         ("indéterminée", ""))  # argasol : /1-livraison existe sans site PrestaShop
+        self.assertTrue(contexte_site([f"https://x.fr/fr/cat/{i}-nom.html" for i in range(20)])["prestashop"])
+        self.assertFalse(contexte_site([f"https://x.fr/a/b/{i}-nom.html" for i in range(30)])["prestashop"])
+        # sur un site PrestaShop : pas de dossier supplémentaire, pas de .html
+        contexte = contexte_site(pretashop)
+        for url in ("https://x.fr/cat/12-coffrets", "https://x.fr/12-coffrets.html", "https://x.fr/coffrets"):
+            self.assertEqual(famille(fiche(url, "produit", "modèle"), contexte), ("indéterminée", ""), url)
+
+    def test_page_du_modele_sans_structure_est_indeterminee(self):  # test 3
+        for type_page in ("produit", "catégorie", "éditorial", "autre", "service"):
+            self.assertEqual(famille(fiche("https://x.fr/une-page", type_page, "modèle"), self.SANS_CMS),
+                             ("indéterminée", ""))
+        self.assertEqual(famille(fiche("https://x.fr/une-page", "non classée", ""), self.SANS_CMS), ("indéterminée", ""))
+
+    def test_types_inchanges_par_la_commande_familles(self):  # test 4
+        corpus = pd.DataFrame(
+            [page("https://x.fr", f"ajouter panier livraison taille {i}") for i in range(5)]
+            + [page("https://x.fr", f"auteur publié lecture article {i}") for i in range(5)]
+        )
+        modele = _pipeline().set_params(tfidf__min_df=1).fit(textes(corpus), ["produit"] * 5 + ["éditorial"] * 5)
+        with tempfile.TemporaryDirectory() as dossier:
+            racine = Path(dossier)
+            contenu, joblib_ = racine / "contenu_x.csv", racine / "m.joblib"
+            urls = ["https://x.fr/", "https://x.fr/blog/a", "https://x.fr/contact", "https://x.fr/shop/a/b/",
+                    "https://x.fr/une-page", "https://x.fr/erreur"]
+            pd.DataFrame([page(u, "ajouter panier") for u in urls[:5]] + [page(urls[5], "", mots="")]
+                         ).to_csv(contenu, index=False)
+            pd.DataFrame({"url": urls, "sitemap_origine": ["x"] * 3 + ["https://x.fr/product-sitemap.xml"] + ["x"] * 2}
+                         ).to_csv(racine / "inventaire_x.csv", index=False)
+            joblib.dump({"modele": modele, "sklearn": sklearn.__version__}, joblib_)
+            with mock.patch.object(cli, "MODELE", joblib_), \
+                    mock.patch.object(cli, "MODELE_FR", racine / "absent.joblib"), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(cli.main(["predire", "--contenu", str(contenu)]), 0)
+                avant = cli._lire(contenu)
+                self.assertEqual(cli.main(["familles", "--contenu", str(contenu)]), 0)
+                apres = cli._lire(contenu)
+                self.assertEqual(cli.main(["familles", "--contenu", str(contenu)]), 0)  # relancer ne duplique pas
+                self.assertEqual(list(cli._lire(contenu).columns), list(apres.columns))
+                self.assertEqual(cli.main(["predire", "--contenu", str(contenu)]), 0)  # predire retire les familles
+                self.assertEqual(list(cli._lire(contenu).columns), list(avant.columns))
+        self.assertEqual(list(apres.columns), [*avant.columns, "famille", "famille_source"])
+        pd.testing.assert_frame_equal(apres[avant.columns], avant)  # type_de_page et type_* inchangés
+        self.assertEqual(list(apres["famille"]), ["information", "éditorial", "information", "produit", "indéterminée", ""])
+        self.assertEqual(list(apres["famille_source"]), ["règle", "structure", "règle", "sitemap", "", ""])
+
+    def test_sitemaps_wordpress_sans_extension_seo(self):  # test 5
+        d = "https://x.fr/"
+        self.assertEqual(type_declare(d + "wp-sitemap-taxonomies-product_cat-1.xml"), "catégorie")
+        self.assertEqual(type_declare(d + "wp-sitemap-posts-product-2.xml"), "produit")
+        self.assertEqual(type_declare(d + "wp-sitemap-posts-post-1.xml"), "éditorial")
+        self.assertEqual(structure_declaree(d + "wp-sitemap-posts-page-1.xml"), "information")
+        self.assertEqual(structure_declaree(d + "category-sitemap.xml"), "éditorial")
+        self.assertEqual(structure_declaree(d + "page-sitemap2.xml"), "information")
+        for nom in ("product_tag-sitemap.xml", "sitemap.xml", "wp-sitemap-taxonomies-category-1.xml"):
+            self.assertIsNone(type_declare(d + nom))
+            self.assertIsNone(structure_declaree(d + nom))
+        self.assertIsNone(type_declare(d + "category-sitemap.xml"))  # pas un type de page
 
 
 class TestRouteurDeLangue(unittest.TestCase):
