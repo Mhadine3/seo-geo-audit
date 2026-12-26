@@ -1,14 +1,14 @@
 """CLI : python -m src.collecte --url <site>
 
 Passage unique : découverte des URLs (le sitemap s'il existe, sinon les liens de la page de
-départ), puis contenu de chaque page extrait à sa première visite. Écrit l'inventaire
-(url, section, statut HTTP constaté, sitemap d'origine) et le CSV de contenu.
+départ), échantillon stratifié par section, puis contenu de chaque page gardée extrait à sa
+première visite. Écrit l'inventaire (toutes les URLs : url, section, statut HTTP constaté,
+sitemap d'origine), les effectifs par section et le CSV de contenu.
 """
 
 from __future__ import annotations
 
 import argparse
-import csv
 import re
 import sys
 from collections import Counter
@@ -16,8 +16,12 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from .client import DELAI_DEFAUT, ClientPoli
-from .decouverte import normaliser, sections
-from .pages import AIDE_DELAI, _positif, delai_valide, ecrire_contenu, passage_unique, resumer
+from .decouverte import normaliser
+from .echantillon import PAR_SECTION, ecrire_effectifs
+from .pages import (
+    AIDE_DELAI, AIDE_PAR_SECTION, _au_moins_un, _positif, delai_valide, ecrire_contenu,
+    ecrire_inventaire, passage_unique, resumer,
+)
 
 __all__ = ["_positif", "main"]
 
@@ -31,8 +35,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--url", required=True, help="site à collecter")
     parser.add_argument("--delai", type=delai_valide, default=DELAI_DEFAUT, help=AIDE_DELAI)
     parser.add_argument(
-        "--max-pages", type=_positif(int), default=None, metavar="N",
-        help="ne visite que les N premières URLs découvertes",
+        "--par-section", type=_au_moins_un, default=PAR_SECTION, metavar="N", help=AIDE_PAR_SECTION
     )
     parser.add_argument(
         "--dossier", type=Path, default=Path("data"),
@@ -45,7 +48,7 @@ def main(argv: list[str] | None = None) -> int:
         parser.error(f"URL invalide : {args.url}")
 
     client = ClientPoli(args.delai)
-    decouverte, lignes, nb_repetes = passage_unique(url, client, args.max_pages)
+    decouverte, lignes, nb_repetes, effectifs = passage_unique(url, client, args.par_section)
     for message in decouverte.avertissements:
         print(f"Attention : {message}", file=sys.stderr)
     if not decouverte.urls:
@@ -58,23 +61,19 @@ def main(argv: list[str] | None = None) -> int:
 
     nom = re.sub(r"[^a-z0-9.-]+", "_", urlsplit(url).netloc)
     inventaire = args.dossier / f"inventaire_{nom}.csv"
-    inventaire.parent.mkdir(parents=True, exist_ok=True)
-    statuts = {str(l["url"]): str(l["statut_http"]) for l in lignes}
-    par_section = sections(decouverte.urls)
-    with inventaire.open("w", newline="", encoding="utf-8") as fichier:
-        ecrivain = csv.writer(fichier)
-        ecrivain.writerow(["url", "section", "statut_http", "sitemap_origine"])
-        for page in decouverte.urls:  # statut vide : URL au-delà de --max-pages, non visitée
-            ecrivain.writerow(
-                [page, par_section[page], statuts.get(page, ""), decouverte.origines[page]]
-            )
-    compte = Counter(statuts.get(u) or "non visitée" for u in decouverte.urls)
+    statuts = ecrire_inventaire(decouverte, lignes, inventaire)
+    effectifs_csv = args.dossier / f"sections_{nom}.csv"
+    ecrire_effectifs(effectifs, effectifs_csv)
+    for section, (total, garde) in effectifs.items():
+        print(f"  section {section} : {garde} / {total}")
+    compte = Counter(statuts.get(u) or "hors échantillon" for u in decouverte.urls)
     print("Statuts HTTP : " + ", ".join(f"{s} = {n}" for s, n in compte.most_common()))
 
     contenu = args.dossier / f"contenu_{nom}.csv"
     ecrire_contenu(lignes, contenu)
     analysees = resumer(lignes, nb_repetes)
     print(f"Inventaire écrit : {inventaire}")
+    print(f"Effectifs par section : {effectifs_csv}")
     print(f"Contenu écrit : {contenu}")
     return 0 if analysees else 1
 

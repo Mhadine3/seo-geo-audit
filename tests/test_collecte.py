@@ -14,8 +14,12 @@ from unittest import mock
 
 from src.collecte import client as client_http
 from src.collecte.__main__ import main
-from src.collecte.client import ClientPoli
+from src.collecte.anti_robot import verification_anti_robot
+from src.collecte.client import Cadence, ClientPoli
+from src.collecte import echantillon
+from src.collecte.echantillon import echantillonner, rangs
 from src.collecte.pages import delai_valide
+from src.collecte.pages import main as main_pages
 from src.collecte.decouverte import sections
 from src.collecte.robots import Robots
 
@@ -81,6 +85,95 @@ class TestCadenceParDomaine(unittest.TestCase):
         self.assertGreater(attentes[0], 0.9)
 
 
+class TestEchantillon(unittest.TestCase):
+    def inventaire(self, produits=1450):
+        return ([{"url": f"https://x.fr/p/{i}", "section": "/p/"} for i in range(produits)]
+                + [{"url": f"https://x.fr/c/{i}", "section": "/c/"} for i in range(10)])
+
+    def test_jusqu_a_1000_urls_site_entier(self):
+        inventaire = self.inventaire(990)  # 1 000 URLs au total : seuil compris
+        gardees, effectifs = echantillonner(inventaire, 200)
+        self.assertEqual(gardees, inventaire)
+        self.assertEqual(effectifs, {"/p/": (990, 990), "/c/": (10, 10)})
+
+    def test_au_dessus_de_1000_urls_echantillon(self):
+        gardees, effectifs = echantillonner(self.inventaire(991), 200)  # 1 001 URLs
+        self.assertEqual(effectifs, {"/p/": (991, 200), "/c/": (10, 10)})
+        self.assertEqual(len(gardees), 210)
+
+    def test_reparti_sur_toute_la_section_petites_sections_entieres(self):
+        gardees, effectifs = echantillonner(self.inventaire(), 200, seuil_entier=0)
+        self.assertEqual(effectifs, {"/p/": (1450, 200), "/c/": (10, 10)})
+        produits = [int(e["url"].rsplit("/", 1)[1]) for e in gardees if e["section"] == "/p/"]
+        self.assertEqual(produits, [i * 1450 // 200 for i in range(200)])  # une sur k ≈ 7,25
+        self.assertEqual((produits[0], produits[-1]), (0, 1442))  # du début à la fin, pas les 200 premières
+        self.assertLessEqual(max(b - a for a, b in zip(produits, produits[1:])), 8)
+        self.assertEqual(len([e for e in gardees if e["section"] == "/c/"]), 10)
+        self.assertEqual(gardees, sorted(gardees, key=self.inventaire().index))  # ordre de l'inventaire
+
+    def test_reproductible(self):
+        self.assertEqual(echantillonner(self.inventaire(), 200), echantillonner(self.inventaire(), 200))
+        self.assertEqual(rangs(5, 200), [0, 1, 2, 3, 4])
+        with self.assertRaises(ValueError):
+            rangs(5, 0)
+
+    def test_page_de_depart_toujours_gardee(self):
+        inventaire = [{"url": f"https://x.fr/{i}", "section": "/"} for i in range(10)]
+        gardees, effectifs = echantillonner(inventaire, 2, toujours={"https://x.fr/3"}, seuil_entier=0)
+        self.assertEqual([e["url"] for e in gardees], ["https://x.fr/0", "https://x.fr/3", "https://x.fr/5"])
+        self.assertEqual(effectifs, {"/": (10, 3)})
+
+
+class TestAntiRobot(unittest.TestCase):
+    def test_pages_de_blocage_reconnues(self):
+        self.assertEqual(verification_anti_robot(
+            b"<html><head><title>Just a moment...</title></head><body></body></html>"), "Cloudflare")
+        self.assertEqual(verification_anti_robot(
+            b"<title> Un instant\xe2\x80\xa6 </title>"), "Cloudflare")
+        self.assertEqual(verification_anti_robot(
+            b"<script>window._cf_chl_opt={cType:'managed'}</script>"), "Cloudflare")
+        self.assertEqual(verification_anti_robot(
+            b'<script src="https://ct.captcha-delivery.com/c.js"></script>'), "DataDome")
+        self.assertEqual(verification_anti_robot(
+            b'<meta http-equiv="refresh" content="0;/.well-known/sgcaptcha/?r=%2F">'), "SiteGround")
+        self.assertEqual(verification_anti_robot(
+            b'<iframe id="main-iframe" src="/_Incapsula_Resource?x=1"></iframe>'), "Imperva")
+
+    def test_pages_normales_non_signalees(self):
+        # Script de protection et reCAPTCHA de formulaire sur une vraie page : pas un blocage.
+        normale = (b"<title>Savon artisanal</title><script src='/cdn-cgi/challenge-platform/scripts/jsd/main.js'>"
+                   b"</script><script src='https://js.datadome.co/tags.js'></script>"
+                   b"<div class='g-recaptcha'></div><script src='/_Incapsula_Resource?SWJIYLWA=1'></script>"
+                   b"<p>Savon au lait de chevre.</p>")
+        self.assertEqual(verification_anti_robot(normale), "")
+
+
+class TestCadencePartagee(unittest.TestCase):
+    def test_deux_clients_en_parallele_respectent_le_delai_du_domaine(self):
+        minimum = mock.patch.object(client_http, "DELAI_MIN", 0)
+        minimum.start()
+        self.addCleanup(minimum.stop)
+        cadence, instants, verrou = Cadence(), [], threading.Lock()
+
+        def requete(*args, **kwargs):
+            with verrou:
+                instants.append(time.monotonic())
+            return mock.MagicMock(status_code=200, headers={})
+
+        clients = [ClientPoli(0.2, cadence) for _ in range(2)]
+        for client in clients:
+            client._session.request = requete
+        fils = [threading.Thread(target=lambda c=c: [c._requete("GET", "https://a.example/") for _ in range(3)])
+                for c in clients]
+        for fil in fils:
+            fil.start()
+        for fil in fils:
+            fil.join()
+        instants.sort()
+        self.assertEqual(len(instants), 6)
+        self.assertGreaterEqual(min(b - a for a, b in zip(instants, instants[1:])), 0.19)
+
+
 class TestSiteLocal(unittest.TestCase):
     def setUp(self):
         minimum = mock.patch.object(client_http, "DELAI_MIN", 0)  # serveur local : pas d'attente
@@ -98,6 +191,8 @@ class TestSiteLocal(unittest.TestCase):
                 self.send_response(statut)
                 if statut == 301:
                     self.send_header("Location", "/")
+                if corps.startswith(b"<html"):
+                    self.send_header("Content-Type", "text/html")
                 self.send_header("Content-Length", str(len(corps)))
                 self.end_headers()
                 if self.command == "GET":
@@ -141,6 +236,7 @@ class TestSiteLocal(unittest.TestCase):
             for chemin in fichiers:
                 with chemin.open(encoding="utf-8", newline="") as fichier:
                     lus[chemin.name.split("_")[0]] = list(csv.reader(fichier))
+            self.effectifs = lus.get("sections")
             return code, lus["inventaire"], lus["contenu"]
 
     def test_passage_unique_part_du_sitemap(self):
@@ -180,12 +276,54 @@ class TestSiteLocal(unittest.TestCase):
         self.assertEqual(origines[f"{self.base}/"], "page de départ")
         self.assertTrue(all(origines.values()))  # origine remplie pour chaque URL
 
-    def test_max_pages_garde_toutes_les_urls(self):
-        _, inventaire, contenu = self.lancer("--max-pages", "1")
+    def test_echantillon_par_section_garde_toutes_les_urls(self):
+        with mock.patch.object(echantillon, "SEUIL_ENTIER", 4):  # 5 URLs : au-dessus du seuil
+            _, inventaire, contenu = self.lancer("--par-section", "1")
         self.assertEqual(len(inventaire) - 1, 5)
         self.assertTrue(all(l[3] for l in inventaire[1:]))  # origine aussi pour les non visitées
-        self.assertEqual(sorted(l[2] for l in inventaire[1:]), [""] * 4 + ["200"])
-        self.assertEqual(len(contenu) - 1, 1)
+        visitees = {l[0]: l[2] for l in inventaire[1:] if l[2]}
+        # Une URL par section : l'accueil pour « / », la première de « /blog/ ».
+        self.assertEqual(visitees, {f"{self.base}/": "200", f"{self.base}/blog/a": "200"})
+        self.assertEqual(len(contenu) - 1, 2)
+        self.assertEqual(self.effectifs, [["section", "urls_total", "urls_echantillon"],
+                                          ["/", "3", "1"], ["/blog/", "2", "1"]])
+
+    def test_inventaire_existant_meme_echantillonnage(self):
+        with tempfile.TemporaryDirectory() as dossier:
+            inventaire = Path(dossier) / "inventaire_local.csv"
+            lignes = [["url", "section", "statut_http"]] + [
+                [f"{self.base}{c}", s, ""] for c, s in
+                (("/", "/"), ("/ancienne", "/"), ("/disparue", "/"), ("/blog/a", "/blog/"), ("/blog/b", "/blog/"))]
+            with inventaire.open("w", newline="", encoding="utf-8") as fichier:
+                csv.writer(fichier).writerows(lignes)
+            sortie = Path(dossier) / "contenu_local.csv"
+            with (contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()),
+                  mock.patch.object(echantillon, "SEUIL_ENTIER", 4)):
+                main_pages(["--inventaire", str(inventaire), "--delai", "0", "--par-section", "1",
+                            "--sortie", str(sortie)])
+            with sortie.open(encoding="utf-8") as fichier:
+                self.assertEqual([l["url"].removeprefix(self.base) for l in csv.DictReader(fichier)],
+                                 ["/", "/blog/a"])
+            with (Path(dossier) / "sections_local.csv").open(encoding="utf-8") as fichier:
+                self.assertEqual(list(csv.reader(fichier))[1:], [["/", "3", "1"], ["/blog/", "2", "1"]])
+
+    def test_sous_le_seuil_site_entier_malgre_par_section(self):
+        _, inventaire, contenu = self.lancer("--par-section", "1")  # 5 URLs, seuil 1 000
+        self.assertEqual(len(contenu) - 1, 5)
+        self.assertEqual(self.effectifs[1:], [["/", "3", "3"], ["/blog/", "2", "2"]])
+
+    def test_verification_anti_robot_en_200_arrete_le_site(self):
+        self.pages["/blog/a"] = (200, b"<html><head><title>Just a moment...</title></head></html>")
+        _, _, contenu = self.lancer()
+        erreurs = {l[0].removeprefix(self.base): l[3] for l in contenu[1:]}
+        self.assertEqual(erreurs["/"], "")
+        self.assertEqual(erreurs["/blog/a"], "vérification anti-robot (Cloudflare, HTTP 200)")
+        self.assertEqual(contenu[0][11], "mots")
+        self.assertEqual([l[11] for l in contenu[1:] if l[0].endswith("/blog/a")], [""])  # pas analysée
+        for chemin in ("/blog/b", "/ancienne", "/disparue"):
+            self.assertEqual(erreurs[chemin], "non visitée (arrêt : vérification anti-robot)")
+        demandes = [c for _, c, _ in self.requetes]
+        self.assertNotIn("/blog/b", demandes)  # aucune requête après le blocage
 
     def test_robots_en_erreur_bloque_toute_collecte(self):
         self.pages["/robots.txt"] = (500, b"")

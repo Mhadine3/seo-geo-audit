@@ -1,11 +1,16 @@
 """Contenu des pages : une visite par page, une ligne par page.
 
-`passage_unique` (utilisé par `python -m src.collecte --url <site>`) découvre les URLs puis
-extrait le contenu de chaque page à sa première visite ; la page de départ, déjà lue pendant
-la découverte, n'est pas redemandée.
+`passage_unique` (utilisé par `python -m src.collecte --url <site>` et par
+`python -m src.concurrents`) découvre les URLs, en tire l'échantillon stratifié par section
+(`echantillon.py`), puis extrait le contenu de chaque page gardée à sa première visite ; la
+page de départ, déjà lue pendant la découverte, n'est pas redemandée.
+
+Une page de vérification anti-robot (`anti_robot.py`), même en HTTP 200, n'est pas analysée
+et arrête la collecte du site : aucun contournement.
 
 CLI : python -m src.collecte.pages --inventaire data/inventaire_<site>.csv
-      reprend le contenu d'un inventaire existant (par exemple filtré sur une langue).
+      reprend le contenu d'un inventaire existant (par exemple filtré sur une langue), avec le
+      même échantillonnage.
 """
 
 from __future__ import annotations
@@ -18,9 +23,12 @@ from collections import Counter
 from pathlib import Path
 
 from . import client as _client
+from .anti_robot import LIBELLE as ANTI_ROBOT
+from .anti_robot import verification_anti_robot
 from .client import DELAI_DEFAUT, REDIRECTIONS_MAX, TYPES_HTML, ClientPoli, CollecteErreur
 from .contenu import Page, analyser, blocs_gabarit, blocs_repetes, compteurs
 from .decouverte import Decouverte, decouvrir, meme_site, normaliser, sections
+from .echantillon import PAR_SECTION, echantillonner, ecrire_effectifs
 
 COLONNES = [
     "url", "section", "statut_http", "erreur", "url_finale", "titre", "meta_description",
@@ -38,6 +46,13 @@ def _positif(type_nombre):
     return convertir
 
 
+def _au_moins_un(texte: str) -> int:
+    valeur = int(texte)
+    if valeur < 1:
+        raise argparse.ArgumentTypeError("doit valoir au moins 1")
+    return valeur
+
+
 def delai_valide(texte: str) -> float:
     """Délai de politesse en secondes : jamais sous DELAI_MIN."""
     valeur = _positif(float)(texte)
@@ -48,7 +63,10 @@ def delai_valide(texte: str) -> float:
 
 AIDE_DELAI = ("secondes entre deux requêtes vers un même domaine (défaut et minimum : "
               "%(default)s ; un Crawl-delay plus long dans robots.txt s'applique)")
+AIDE_PAR_SECTION = ("URLs gardées au plus par section, réparties sur toute la section ; "
+                    "petites sections entières (défaut : %(default)s)")
 REFUS_MAX = 5  # refus ou pannes consécutifs avant de laisser le site tranquille
+ARRET_ANTI_ROBOT = f"non visitée (arrêt : {ANTI_ROBOT})"
 
 journal = logging.getLogger("collecte.pages")
 
@@ -86,6 +104,9 @@ def recuperer(
             return statut, f"HTTP {statut}", finale, None
         if reponse.type_contenu not in TYPES_HTML:
             return statut, f"pas du HTML ({reponse.type_contenu or 'type absent'})", finale, None
+        protection = verification_anti_robot(reponse.corps)
+        if protection:
+            return statut, f"{ANTI_ROBOT} ({protection}, HTTP {statut})", finale, None
         return statut, "", finale, analyser(reponse.corps, reponse.encodage)
     except CollecteErreur as erreur:
         return statut, str(erreur).removeprefix(f"{finale} : "), finale, None
@@ -116,7 +137,11 @@ def collecter(
             statut, erreur = connu, interrompu
         elif url in deja_lues:
             finale, corps = deja_lues[url]
-            statut, erreur, page = "200", "", analyser(corps)
+            protection = verification_anti_robot(corps)
+            if protection:
+                statut, erreur = "200", f"{ANTI_ROBOT} ({protection}, HTTP 200)"
+            else:
+                statut, erreur, page = "200", "", analyser(corps)
         elif _deja_ecartee(connu):
             statut, erreur = connu, f"HTTP {connu} (étape 1)"
         else:
@@ -130,6 +155,9 @@ def collecter(
             if refus == REFUS_MAX:
                 interrompu = "non visitée (arrêt après refus répétés)"
                 journal.error("%d échecs de suite : arrêt de la collecte sur ce site", refus)
+        if erreur.startswith(ANTI_ROBOT):
+            interrompu = ARRET_ANTI_ROBOT
+            journal.error("%s : %s, arrêt de la collecte sur ce site", url, erreur)
         if erreur and erreur != interrompu:
             journal.warning("[%d/%d] %s : %s", rang, len(inventaire), url, erreur)
         elif page:
@@ -153,24 +181,41 @@ def collecter(
 
 
 def passage_unique(
-    url: str, client: ClientPoli, max_pages: int | None = None, max_sitemaps: int | None = None
-) -> tuple[Decouverte, list[dict[str, str | int]], int]:
-    """Découverte puis contenu, chaque page visitée une seule fois.
+    url: str, client: ClientPoli, par_section: int = PAR_SECTION,
+    max_sitemaps: int | None = None,
+) -> tuple[Decouverte, list[dict[str, str | int]], int, dict[str, tuple[int, int]]]:
+    """Découverte, échantillon stratifié, puis contenu, chaque page visitée une seule fois.
 
-    Renvoie (découverte, lignes du CSV de contenu, nombre de blocs répétés retirés). Les
-    lignes portent le statut HTTP constaté : l'inventaire s'en déduit, sans requête de
-    vérification à part.
+    Renvoie (découverte, lignes du CSV de contenu, nombre de blocs répétés retirés, effectifs
+    par section : total et échantillonné). Les lignes portent le statut HTTP constaté :
+    l'inventaire s'en déduit, sans requête de vérification à part.
     """
     decouverte = decouvrir(url, client, max_sitemaps)
-    par_section = sections(decouverte.urls)
-    inventaire = [{"url": u, "section": par_section[u], "statut_http": ""} for u in decouverte.urls]
-    if max_pages is not None:
-        inventaire = inventaire[:max_pages]
+    par_url = sections(decouverte.urls)
+    inventaire = [{"url": u, "section": par_url[u], "statut_http": ""} for u in decouverte.urls]
     deja_lues = {}
     if decouverte.depart_html is not None:
         deja_lues[decouverte.depart] = (decouverte.depart, decouverte.depart_html)
+    inventaire, effectifs = echantillonner(inventaire, par_section, deja_lues)
     lignes, nb_repetes = collecter(inventaire, client, deja_lues) if inventaire else ([], 0)
-    return decouverte, lignes, nb_repetes
+    return decouverte, lignes, nb_repetes, effectifs
+
+
+def ecrire_inventaire(
+    decouverte: Decouverte, lignes: list[dict[str, str | int]], chemin: Path
+) -> dict[str, str]:
+    """Toutes les URLs découvertes (statut vide : hors échantillon, non visitée) ; renvoie les
+    statuts constatés, URL -> statut HTTP."""
+    statuts = {str(l["url"]): str(l["statut_http"]) for l in lignes}
+    par_url = sections(decouverte.urls)
+    chemin.parent.mkdir(parents=True, exist_ok=True)
+    with chemin.open("w", newline="", encoding="utf-8") as fichier:
+        ecrivain = csv.writer(fichier)
+        ecrivain.writerow(["url", "section", "statut_http", "sitemap_origine"])
+        ecrivain.writerows(
+            [u, par_url[u], statuts.get(u, ""), decouverte.origines[u]] for u in decouverte.urls
+        )
+    return statuts
 
 
 def ecrire_contenu(lignes: list[dict[str, str | int]], sortie: Path) -> None:
@@ -203,7 +248,7 @@ def main(argv: list[str] | None = None) -> int:
         "--delai", type=delai_valide, default=DELAI_DEFAUT, help=AIDE_DELAI,
     )
     parser.add_argument(
-        "--max-pages", type=_positif(int), metavar="N", help="ne traite que les N premières pages"
+        "--par-section", type=_au_moins_un, default=PAR_SECTION, metavar="N", help=AIDE_PAR_SECTION
     )
     parser.add_argument(
         "--sortie", type=Path, help="CSV de sortie (défaut : data/contenu_<site>.csv)"
@@ -219,19 +264,21 @@ def main(argv: list[str] | None = None) -> int:
         parser.error(f"inventaire illisible : {erreur}")
     if not {"url", "section", "statut_http"} <= set(lecteur.fieldnames or ()):
         parser.error("inventaire invalide : colonnes url, section, statut_http attendues")
-    if args.max_pages is not None and args.max_pages < len(inventaire):
-        journal.info("Limité à %d pages sur %d", args.max_pages, len(inventaire))
-        inventaire = inventaire[: args.max_pages]
     if not inventaire:
         parser.error("aucune page à traiter")
+    inventaire, effectifs = echantillonner(inventaire, args.par_section)
+    journal.info("Échantillon : %d pages sur %d", len(inventaire), sum(t for t, _ in effectifs.values()))
 
     lignes, nb_repetes = collecter(inventaire, ClientPoli(args.delai))
 
     site = args.inventaire.stem.removeprefix("inventaire_")
     sortie = args.sortie or Path("data") / f"contenu_{site}.csv"
     ecrire_contenu(lignes, sortie)
+    effectifs_csv = sortie.with_name(f"sections_{sortie.stem.removeprefix('contenu_')}.csv")
+    ecrire_effectifs(effectifs, effectifs_csv)
     analysees = resumer(lignes, nb_repetes)
     print(f"Contenu écrit : {sortie}")
+    print(f"Effectifs par section : {effectifs_csv}")
     return 0 if analysees else 1
 
 

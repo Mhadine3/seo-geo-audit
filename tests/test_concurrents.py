@@ -1,4 +1,5 @@
-"""Orchestration vérifiée sur deux sites locaux : l'un répond, l'autre bloque."""
+"""Orchestration vérifiée sur des sites locaux : l'un répond, un autre bloque (HTTP 403 ou page
+anti-robot en HTTP 200), deux sites ouverts sont collectés en parallèle."""
 
 import contextlib
 import csv
@@ -6,6 +7,7 @@ import io
 import logging
 import tempfile
 import threading
+import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -16,6 +18,7 @@ import pandas as pd
 import sklearn
 
 from src.collecte import client as client_http
+from src.collecte import echantillon
 from src.collecte.client import ECHEC_LOCAL, ClientPoli
 from src.collecte.decouverte import decouvrir
 from src.concurrents.__main__ import lire_resultats, main, statut_echec
@@ -23,16 +26,24 @@ from src.modeles import __main__ as etape_4
 from src.modeles.classifieur import _pipeline, textes
 
 
-def servir(test, bloque):
+DEFI = b"<html><head><title>Just a moment...</title></head><body></body></html>"
+
+
+def servir(test, bloque, journal=None, hote="127.0.0.1"):
+    """`bloque` : False, True (HTTP 403) ou "anti-robot" (page de vérification en HTTP 200)."""
     class Site(BaseHTTPRequestHandler):
         def do_CONNECT(self):
             self.send_error(403)
 
         def do_GET(self):
+            if journal is not None:
+                journal.append(time.monotonic())
             existe = self.path in ("/", "/a", "/b", "/c")
-            statut = 403 if bloque else 200 if existe else 404
+            statut = 403 if bloque is True else 200 if existe else 404
             liens = "".join(f'<a href="/{c}">{c}</a>' for c in "abc")
             corps = f"<title>t</title><h1>Savon</h1><p>savon noir {self.path[1:]}</p>{liens}{test.suffixe}".encode()
+            if bloque == "anti-robot":
+                corps = DEFI
             self.send_response(statut)
             self.send_header("Content-Type", "text/html")
             self.end_headers()
@@ -42,11 +53,11 @@ def servir(test, bloque):
         def log_message(self, *args):
             pass
 
-    serveur = ThreadingHTTPServer(("127.0.0.1", 0), Site)
+    serveur = ThreadingHTTPServer((hote, 0), Site)
     test.addCleanup(serveur.server_close)
     test.addCleanup(serveur.shutdown)
     threading.Thread(target=serveur.serve_forever, daemon=True).start()
-    return f"127.0.0.1:{serveur.server_port}"
+    return f"{hote}:{serveur.server_port}"
 
 
 class TestConcurrents(unittest.TestCase):
@@ -101,33 +112,84 @@ class TestConcurrents(unittest.TestCase):
         with (mock.patch.object(etape_4, "MODELE", self.dossier / "m.joblib"),
               contextlib.redirect_stdout(io.StringIO())):
             main(["--resultats", str(fichier), "--dossier", str(self.dossier / "c"),
-                  "--delai", "0", "--schema", "http", "--max-pages", "3"])
+                  "--delai", "0", "--schema", "http", "--par-section", "3"])
         with (self.dossier / "c" / "bilan.csv").open(encoding="utf-8") as f:
             premier, second = csv.DictReader(f)
         self.assertEqual((premier["statut"], premier["pages_analysees"]), ("bloqué par le site", "0"))
         self.assertIn("HTTP 403", premier["remarque"])
         self.assertEqual(second["statut"], "collecté")
         self.assertEqual(
-            (second["pages_listees"], second["pages_retenues"], second["pages_analysees"]), ("4", "3", "3")
+            (second["pages_listees"], second["pages_retenues"], second["pages_analysees"]), ("4", "4", "4")
         )
         self.assertEqual(second["mots_median"], "7")  # H1 1 + savon noir 2 + lettre 1 + liens 3
         nom = ouvert.replace(":", "_")
         self.assertEqual(
             {p.name for p in (self.dossier / "c" / nom).iterdir()},
-            {f"inventaire_{nom}.csv", f"contenu_{nom}.csv", f"mots_cles_{nom}.csv", f"mots_cles_{nom}.md"},
+            {f"inventaire_{nom}.csv", f"contenu_{nom}.csv", f"mots_cles_{nom}.csv", f"mots_cles_{nom}.md",
+             f"sections_{nom}.csv"},
         )
+        with (self.dossier / "c" / nom / f"inventaire_{nom}.csv").open(encoding="utf-8") as f:
+            inventaire = list(csv.reader(f))
+        self.assertEqual(inventaire[0], ["url", "section", "statut_http", "sitemap_origine"])
+        self.assertEqual(sorted(l[3] for l in inventaire[1:]),
+                         ["liens de la page de départ"] * 3 + ["page de départ"])
+        with (self.dossier / "c" / nom / f"sections_{nom}.csv").open(encoding="utf-8") as f:
+            self.assertEqual(list(csv.reader(f))[1:], [["/", "4", "4"]])  # 4 URLs ≤ 1 000 : site entier
 
         # Reprise d'un seul site, avec une page plus longue que la limite par défaut de csv.
         self.suffixe = "<p>" + "mot " * 40000 + "</p>"
+        # Seuil abaissé sous 4 URLs : même code d'échantillonnage que pour le client.
         with (mock.patch.object(etape_4, "MODELE", self.dossier / "m.joblib"),
+              mock.patch.object(echantillon, "SEUIL_ENTIER", 3),
               contextlib.redirect_stdout(io.StringIO())):
             main(["--resultats", str(fichier), "--dossier", str(self.dossier / "c"), "--delai", "0",
-                  "--schema", "http", "--max-pages", "1", "--sites", ouvert])
+                  "--schema", "http", "--par-section", "1", "--sites", ouvert])
+        with (self.dossier / "c" / nom / f"sections_{nom}.csv").open(encoding="utf-8") as f:
+            self.assertEqual(list(csv.reader(f))[1:], [["/", "4", "1"]])
         with (self.dossier / "c" / "bilan.csv").open(encoding="utf-8") as f:
             garde, repris = csv.DictReader(f)
         self.assertEqual(garde, premier)
         self.assertEqual((repris["statut"], repris["pages_analysees"]), ("collecté", "1"))
         self.assertGreater(int(repris["mots_median"]), 40000)
+
+    def modele(self):
+        corpus = pd.DataFrame({"titre": ["a", "b"], "meta_description": "", "texte": ["savon", "noir"]})
+        modele = _pipeline().set_params(tfidf__min_df=1).fit(textes(corpus), ["produit", "autre"])
+        joblib.dump({"modele": modele, "sklearn": sklearn.__version__}, self.dossier / "m.joblib")
+        return mock.patch.object(etape_4, "MODELE", self.dossier / "m.joblib")
+
+    def test_page_anti_robot_en_200_site_bloque(self):
+        defi, ouvert = servir(self, "anti-robot"), servir(self, False)
+        fichier = self.resultats([1, "google", defi, "niche"], [2, "bing", ouvert, "niche"])
+        with self.modele(), contextlib.redirect_stdout(io.StringIO()):
+            main(["--resultats", str(fichier), "--dossier", str(self.dossier / "c"),
+                  "--delai", "0", "--schema", "http"])
+        with (self.dossier / "c" / "bilan.csv").open(encoding="utf-8") as f:
+            premier, second = csv.DictReader(f)
+        self.assertEqual((premier["statut"], premier["pages_analysees"]), ("bloqué par le site", "0"))
+        self.assertIn("vérification anti-robot", premier["remarque"])
+        self.assertFalse((self.dossier / "c" / defi.replace(":", "_") / f"mots_cles_{defi.replace(':', '_')}.csv").exists())
+        self.assertEqual(second["statut"], "collecté")
+
+    def test_sites_collectes_en_parallele(self):
+        temps_a, temps_b = [], []
+        # Deux domaines distincts pour la cadence : 127.0.0.1 et 127.0.0.2.
+        site_a = servir(self, False, temps_a)
+        site_b = servir(self, False, temps_b, "127.0.0.2")
+        fichier = self.resultats([1, "google", site_a, "niche"], [2, "bing", site_b, "niche"])
+        with self.modele(), contextlib.redirect_stdout(io.StringIO()):
+            main(["--resultats", str(fichier), "--dossier", str(self.dossier / "c"),
+                  "--delai", "0.2", "--schema", "http", "--paralleles", "2"])
+        # Chaque site garde son délai entre deux requêtes...
+        for temps in (temps_a, temps_b):
+            self.assertGreaterEqual(min(b - a for a, b in zip(temps, temps[1:])), 0.19)
+        # ... et les deux sites avancent en même temps, pas l'un après l'autre.
+        self.assertLess(min(temps_b), max(temps_a))
+        self.assertLess(min(temps_a), max(temps_b))
+        tous = sorted(temps_a + temps_b)
+        self.assertLess(min(b - a for a, b in zip(tous, tous[1:])), 0.19)  # domaines différents : pas d'attente mutuelle
+        with (self.dossier / "c" / "bilan.csv").open(encoding="utf-8") as f:
+            self.assertEqual([l["statut"] for l in csv.DictReader(f)], ["collecté", "collecté"])
 
 
 if __name__ == "__main__":

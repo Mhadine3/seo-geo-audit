@@ -2,11 +2,14 @@
 
 Cadence tenue domaine par domaine : au moins DELAI_MIN secondes entre deux requêtes vers un
 même domaine ; un Crawl-delay plus long déclaré par son robots.txt s'applique à ce domaine.
+Plusieurs clients (un par site, sites collectés en parallèle) peuvent partager une même
+`Cadence` : la règle vaut alors pour toutes leurs requêtes réunies.
 """
 
 from __future__ import annotations
 
 import re
+import threading
 import time
 from dataclasses import dataclass
 from urllib.parse import urljoin, urlsplit
@@ -62,10 +65,35 @@ def domaine(url: str) -> str:
     return (urlsplit(url).hostname or "").removeprefix("www.")
 
 
+class Cadence:
+    """Instant de la dernière requête par domaine, sûr entre fils d'exécution.
+
+    Les requêtes vers un même domaine passent une à une (verrou du domaine) ; chacune attend
+    le délai depuis la fin de la précédente, quel que soit le client qui l'a envoyée.
+    """
+
+    def __init__(self) -> None:
+        self._verrou = threading.Lock()
+        self._verrous: dict[str, threading.Lock] = {}
+        self._derniere: dict[str, float] = {}
+
+    def verrou(self, cle: str) -> threading.Lock:
+        with self._verrou:
+            return self._verrous.setdefault(cle, threading.Lock())
+
+    def attendre(self, cle: str, delai: float) -> None:
+        """À appeler sous `verrou(cle)`."""
+        if cle in self._derniere:
+            time.sleep(max(0.0, self._derniere[cle] + delai - time.monotonic()))
+
+    def noter(self, cle: str) -> None:
+        self._derniere[cle] = time.monotonic()
+
+
 class ClientPoli:
-    def __init__(self, delai: float = DELAI_DEFAUT):
+    def __init__(self, delai: float = DELAI_DEFAUT, cadence: Cadence | None = None):
         self.delai = max(delai, DELAI_MIN)  # délai demandé, jamais sous le minimum
-        self._derniere: dict[str, float] = {}  # domaine -> instant de la dernière requête
+        self._cadence = cadence or Cadence()
         self._crawl_delay: dict[str, float] = {}  # domaine -> Crawl-delay de son robots.txt
         self._robots: dict[str, Robots] = {}
         self._session = requests.Session()
@@ -78,9 +106,12 @@ class ClientPoli:
     def _requete(self, methode: str, url: str) -> requests.Response:
         """Une requête, sans suivre les redirections, en respectant la cadence du domaine."""
         cle = domaine(url)
+        with self._cadence.verrou(cle):
+            return self._requete_cadencee(methode, url, cle)
+
+    def _requete_cadencee(self, methode: str, url: str, cle: str) -> requests.Response:
         for essai in range(ESSAIS_RESEAU):
-            if cle in self._derniere:
-                time.sleep(max(0.0, self._derniere[cle] + self.delai_pour(url) - time.monotonic()))
+            self._cadence.attendre(cle, self.delai_pour(url))
             try:
                 reponse = self._session.request(
                     methode, url, timeout=TIMEOUT, allow_redirects=False, stream=True
@@ -95,7 +126,7 @@ class ClientPoli:
             except (requests.RequestException, ValueError) as erreur:
                 raise CollecteErreur(f"{url} : {type(erreur).__name__}") from erreur
             finally:
-                self._derniere[cle] = time.monotonic()
+                self._cadence.noter(cle)
             # Le serveur demande de ralentir : on attend ce qu'il indique, une seule fois.
             attente = reponse.headers.get("Retry-After", "")
             if (
