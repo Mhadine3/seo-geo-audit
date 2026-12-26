@@ -239,6 +239,13 @@ class TestConcurrents(unittest.TestCase):
         self.assertTrue((contenu.parent / f"mots_cles_{nom}.csv").exists())
         self.assertIn("type_de_page", contenu.read_text(encoding="utf-8").splitlines()[0])
 
+    def test_bilan_compte_les_reponses_429_du_site(self):
+        coupe = servir(self, False, routes={"/b": (429, b"")})  # 1 requête + 3 relances, toutes en 429
+        bilan = self.lancer_bilan([1, "google", coupe, "niche"])
+        self.assertEqual(bilan[coupe]["reponses_429"], "4")
+        calme = servir(self, False)
+        self.assertEqual(self.lancer_bilan([1, "google", calme, "niche"])[calme]["reponses_429"], "0")
+
     def test_avec_client_meme_code_meme_execution(self):  # test 12
         client, concurrent = servir(self, False), servir(self, False)
         lignes = [[1, "google", concurrent, "niche"], [2, "bing", client, "site client"]]

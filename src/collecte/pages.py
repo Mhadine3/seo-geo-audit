@@ -115,7 +115,7 @@ def recuperer(
         if protection:
             return statut, f"{ANTI_ROBOT} ({protection}, HTTP {statut})", finale, None, instant
         if archive:
-            archive.garder(url, reponse.corps, reponse.encodage, instant)
+            archive.garder(url, reponse.corps, reponse.encodage, instant, finale)
         return statut, "", finale, analyser(reponse.corps, reponse.encodage), instant
     except CollecteErreur as erreur:
         return statut, str(erreur).removeprefix(f"{finale} : "), finale, None, instant
@@ -142,6 +142,8 @@ def collecter(
     refus = 0
     interrompu = ""
     connues = {entree["url"] for entree in inventaire}
+    if archive:
+        archive.commencer()  # l'index se remplit page après page
     for rang, position in enumerate(ordre_de_visite(inventaire), 1):
         entree = inventaire[position]
         url, connu = entree["url"], entree["statut_http"]
@@ -155,7 +157,7 @@ def collecter(
                 statut, erreur = "200", f"{ANTI_ROBOT} ({protection}, HTTP 200)"
             else:
                 if archive:
-                    archive.garder(url, corps, None, instant)
+                    archive.garder(url, corps, None, instant, finale)
                 statut, erreur, page = "200", "", analyser(corps)
         elif _deja_ecartee(connu):
             statut, erreur = connu, f"HTTP {connu} (étape 1)"
@@ -189,6 +191,8 @@ def collecter(
         }
         pages[position] = page
         instants[position] = instant
+        if archive:
+            archive.ajouter({**lignes[position], "collecte_le": instant})
 
     nb_repetes = calculer_compteurs(lignes, pages)
     for ligne, instant in zip(lignes, instants):

@@ -210,6 +210,16 @@ class TestRecul429(unittest.TestCase):
             reponse = client._requete("GET", url)
         return reponse, dormi
 
+    def test_429_comptes_par_domaine(self):
+        cadence = Cadence()
+        client = ClientPoli(delai=1.0, cadence=cadence)
+        client._session.request = mock.Mock(side_effect=[
+            self.reponse(429), self.reponse(429), self.reponse(200), self.reponse(200)])
+        with (mock.patch("src.collecte.client.time.sleep"), mock.patch.object(Cadence, "attendre")):
+            client._requete("GET", "https://a.example/p")  # 2 x 429 puis 200
+            client._requete("GET", "https://www.b.example/p")
+        self.assertEqual((cadence.reponses_429("a.example"), cadence.reponses_429("b.example")), (2, 0))
+
     def test_429_puis_200_attend_30_s_et_double_le_delai(self):  # test 4
         client = self.client(self.reponse(429), self.reponse(200))
         reponse, attentes = self.attentes(client)
@@ -386,7 +396,7 @@ class TestSiteLocal(unittest.TestCase):
         code, inventaire, contenu = self.lancer()
         self.assertEqual(code, 0)
         self.assertEqual(inventaire[0], ["url", "section", "statut_http", "sitemap_origine"])
-        # Sitemap présent : /sans-head, lié depuis l'accueil mais absent du sitemap, n'est pas suivi.
+        # /sans-head, lié depuis l'accueil mais absent du sitemap, est ajouté (origine : les liens).
         # Origine : le premier sitemap qui liste l'URL (/blog/a est dans s1 et s2).
         s1, s2 = f"{self.base}/s1.xml", f"{self.base}/s2.xml.gz"
         self.assertCountEqual(inventaire[1:], [
@@ -395,14 +405,15 @@ class TestSiteLocal(unittest.TestCase):
             [f"{self.base}/blog/b", "/blog/", "200", s1],
             [f"{self.base}/ancienne", "/", "301", s2],
             [f"{self.base}/disparue", "/", "404", s2],
+            [f"{self.base}/sans-head", "/", "200", "liens de la page de départ"],
         ])
-        self.assertEqual(len(contenu) - 1, 5)  # une ligne de contenu par URL
+        self.assertEqual(len(contenu) - 1, 6)  # une ligne de contenu par URL
         requetes = [(m, c) for m, c, _ in self.requetes]
         self.assertEqual(requetes[0], ("GET", "/robots.txt"))
         self.assertNotIn(("GET", "/prive/x"), requetes)
         self.assertNotIn("HEAD", {m for m, _ in requetes})  # plus de vérification de statut à part
         pages = [c for m, c in requetes if not c.endswith((".txt", ".xml", ".gz"))]
-        self.assertEqual(sorted(pages), sorted(["/", "/blog/a", "/blog/b", "/ancienne", "/disparue"]))
+        self.assertEqual(sorted(pages), sorted(["/", "/blog/a", "/blog/b", "/ancienne", "/disparue", "/sans-head"]))
 
     def test_sans_sitemap_les_liens_de_l_accueil(self):
         self.pages["/robots.txt"] = (200, b"User-agent: *\nDisallow: /prive")
@@ -422,14 +433,14 @@ class TestSiteLocal(unittest.TestCase):
     def test_echantillon_par_section_garde_toutes_les_urls(self):
         with mock.patch.object(echantillon, "SEUIL_ENTIER", 4):  # 5 URLs : au-dessus du seuil
             _, inventaire, contenu = self.lancer("--par-section", "1")
-        self.assertEqual(len(inventaire) - 1, 5)
+        self.assertEqual(len(inventaire) - 1, 6)
         self.assertTrue(all(l[3] for l in inventaire[1:]))  # origine aussi pour les non visitées
         visitees = {l[0]: l[2] for l in inventaire[1:] if l[2]}
         # Une URL par section : l'accueil pour « / », la première de « /blog/ ».
         self.assertEqual(visitees, {f"{self.base}/": "200", f"{self.base}/blog/a": "200"})
         self.assertEqual(len(contenu) - 1, 2)
         self.assertEqual(self.effectifs, [["section", "urls_total", "urls_echantillon"],
-                                          ["/", "3", "1"], ["/blog/", "2", "1"]])
+                                          ["/", "4", "1"], ["/blog/", "2", "1"]])
 
     def test_inventaire_existant_meme_echantillonnage(self):
         with tempfile.TemporaryDirectory() as dossier:
@@ -503,23 +514,128 @@ class TestSiteLocal(unittest.TestCase):
             self.assertEqual(len(self.requetes), avant)  # aucune requête reçue par le serveur
             self.assertEqual(rejoue.read_bytes(), (racine / f"contenu_{site}.csv").read_bytes())  # identique, octet pour octet
 
+    def lancer_dossier(self, dossier, *options):
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            return main(["--url", self.base, "--delai", "0", "--dossier", dossier, *options])
+
+    @staticmethod
+    def lire_csv(chemin):
+        with Path(chemin).open(encoding="utf-8", newline="") as fichier:
+            return list(csv.DictReader(fichier))
+
+    def test_liens_de_l_accueil_absents_du_sitemap(self):  # étape 003, §3.1 et amendement 1
+        self.pages["/"] = (200, b'<a href="/sans-head">1</a><a href="/blog/a/">2</a>'
+                                b'<a href="/blog/b?variant=1">3</a><a href="/Blog.asp?PBMInit=1">4</a>'
+                                b'<a href="/prive/y">5</a>')
+        self.pages["/Blog.asp?PBMInit=1"] = (200, b"d")
+        _, inventaire, _ = self.lancer()
+        origines = {l[0].removeprefix(self.base): l[3] for l in inventaire[1:]}
+        s1 = f"{self.base}/s1.xml"
+        self.assertEqual(origines["/sans-head"], "liens de la page de départ")
+        self.assertEqual(origines["/Blog.asp?PBMInit=1"], "liens de la page de départ")  # gardé
+        self.assertEqual(origines["/blog/a"], s1)  # l'URL du sitemap est conservée, pas la barre finale
+        self.assertEqual(origines["/blog/b"], s1)
+        self.assertEqual(len(origines), 7)  # 5 du sitemap + 2 liens ; /prive/y interdit, doublons écartés
+        demandes = [c for _, c, _ in self.requetes]
+        for ecarte in ("/blog/a/", "/blog/b?variant=1", "/prive/y"):
+            self.assertNotIn(ecarte, demandes)
+
+    def test_lien_deja_au_sitemap_sous_une_autre_ecriture(self):
+        from src.collecte.decouverte import _cle, _deja_listee
+        listees = {_cle(u) for u in ("https://exemple.fr/produits/savon", "https://exemple.fr/p/x?a=1")}
+        for lien in ("http://exemple.fr/produits/savon", "https://www.exemple.fr/produits/savon",
+                     "https://exemple.fr/produits/savon/", "https://exemple.fr/produits/savon?variant=1",
+                     "http://www.exemple.fr/p/x/?a=1"):
+            self.assertTrue(_deja_listee(lien, listees), lien)
+        for lien in ("https://exemple.fr/produits/argan", "https://exemple.fr/p/x?a=2",
+                     "https://exemple.fr/Blog.asp?PBMInit=1", "https://autre.fr/produits/savon"):
+            self.assertFalse(_deja_listee(lien, listees), lien)
+
+    def test_arret_brutal_l_index_contient_les_pages_recues(self):  # étape 003, §3.2
+        for chemin in ("/blog/a", "/blog/b", "/sans-head"):
+            self.pages[chemin] = (200, b"<html><title>t</title><p>page " + chemin.encode() + b"</p></html>")
+        vrai, appels = pages_collecte.recuperer, []
+
+        def coupe(*args, **kwargs):
+            if len(appels) == 2:
+                raise SystemExit("PC éteint")  # n'est pas une Exception : rien ne le rattrape
+            appels.append(args[1])
+            return vrai(*args, **kwargs)
+
+        with tempfile.TemporaryDirectory() as dossier, \
+                mock.patch.object(pages_collecte, "recuperer", side_effect=coupe):
+            with self.assertRaises(SystemExit):
+                self.lancer_dossier(dossier)
+            index = self.lire_csv(next(Path(dossier).glob("html_*.csv")))
+            urls = {i["url"] for i in index}
+            self.assertEqual(len(index), 3)  # l'accueil (lu à la découverte) et 2 pages visitées
+            self.assertTrue(set(appels) <= urls and f"{self.base}/" in urls)
+            archives = {f.name for f in Path(dossier).glob("html_*/*.html.gz")}
+            self.assertTrue(archives)
+            self.assertEqual(archives, {i["fichier"] for i in index if i["fichier"]})  # chaque fichier a son adresse
+
+    def test_rejeu_reanalyse_une_page_en_analyse_impossible(self):  # étape 003, §3.3
+        self.pages["/blog/a"] = (200, b"<html><title>A</title><p>BOOM savon</p></html>")
+        vrai = pages_collecte.analyser
+
+        def casse(corps, *args, **kwargs):
+            if b"BOOM" in corps:
+                raise ValueError("analyseur cassé")
+            return vrai(corps, *args, **kwargs)
+
+        with tempfile.TemporaryDirectory() as dossier:
+            with mock.patch.object(pages_collecte, "analyser", side_effect=casse):
+                self.lancer_dossier(dossier)
+            racine = Path(dossier)
+            site = next(racine.glob("inventaire_*.csv")).stem.removeprefix("inventaire_")
+            avant = {l["url"].removeprefix(self.base): l for l in self.lire_csv(racine / f"contenu_{site}.csv")}
+            self.assertEqual(avant["/blog/a"]["erreur"], "analyse impossible (ValueError)")
+            self.assertEqual(avant["/blog/a"]["mots"], "")
+            index = {i["url"].removeprefix(self.base): i for i in self.lire_csv(racine / f"html_{site}.csv")}
+            self.assertNotEqual(index["/blog/a"]["fichier"], "")  # archivée malgré l'échec
+            n = len(self.requetes)
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                main_rejeu(["--dossier", dossier, "--site", site, "--sortie", str(racine / "rejoue.csv")])
+            apres = {l["url"].removeprefix(self.base): l for l in self.lire_csv(racine / "rejoue.csv")}
+            self.assertEqual(len(self.requetes), n)  # aucune requête
+            self.assertEqual(apres["/blog/a"]["erreur"], "")
+            self.assertNotEqual(apres["/blog/a"]["mots"], "")
+            self.assertEqual(apres["/blog/a"]["url_finale"], f"{self.base}/blog/a")
+            self.assertEqual(apres["/blog/b"], avant["/blog/b"])  # les autres lignes ne bougent pas
+
+    def test_rejeu_identique_pour_une_page_windows_1252(self):  # étape 003, §3 (relecture 002)
+        texte = "<html><title>Prix</title><h1>Crème</h1><p>Savon à 12 € l'unité, très doux</p></html>"
+        self.pages["/page-w"] = (200, texte.encode("cp1252"))
+        self.entetes = {"/page-w": {"Content-Type": "text/html; charset=windows-1252"}}
+        s1 = self.pages["/s1.xml"][1].replace(b"</urlset>", f"<url><loc>{self.base}/page-w</loc></url></urlset>".encode())
+        self.pages["/s1.xml"] = (200, s1)
+        with tempfile.TemporaryDirectory() as dossier:
+            self.lancer_dossier(dossier)
+            racine = Path(dossier)
+            site = next(racine.glob("inventaire_*.csv")).stem.removeprefix("inventaire_")
+            ligne = next(l for l in self.lire_csv(racine / f"contenu_{site}.csv") if l["url"].endswith("/page-w"))
+            self.assertIn("12 € l'unité, très doux", ligne["texte"])
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                main_rejeu(["--dossier", dossier, "--site", site, "--sortie", str(racine / "rejoue.csv")])
+            self.assertEqual((racine / "rejoue.csv").read_bytes(), (racine / f"contenu_{site}.csv").read_bytes())
+
     def test_langue_de_bout_en_bout(self):
         s1 = self.pages["/s1.xml"][1].replace(
             b"</urlset>", f"<url><loc>{self.base}/nl/a</loc></url><url><loc>{self.base}/en/b</loc></url></urlset>".encode())
         self.pages["/s1.xml"] = (200, s1)
         self.pages["/nl/a"] = self.pages["/en/b"] = (200, b"x")
         _, inventaire, contenu = self.lancer()
-        self.assertEqual(len(inventaire) - 1, 7)  # l'inventaire garde toutes les URLs découvertes
-        self.assertEqual(len(contenu) - 1, 5)  # seules les pages françaises sont visitées
+        self.assertEqual(len(inventaire) - 1, 8)  # l'inventaire garde toutes les URLs découvertes
+        self.assertEqual(len(contenu) - 1, 6)  # seules les pages françaises sont visitées
         self.assertNotIn("/nl/a", [c for _, c, _ in self.requetes])
         self.assertNotIn("/en/b", [c for _, c, _ in self.requetes])
         self.assertEqual(self.langues, [["prefixe", "urls_exclues"], ["/en/", "1"], ["/nl/", "1"]])
-        self.assertEqual(self.effectifs[1:], [["/", "3", "3"], ["/blog/", "2", "2"]])
+        self.assertEqual(self.effectifs[1:], [["/", "4", "4"], ["/blog/", "2", "2"]])
 
     def test_sous_le_seuil_site_entier_malgre_par_section(self):
-        _, inventaire, contenu = self.lancer("--par-section", "1")  # 5 URLs, seuil 1 000
-        self.assertEqual(len(contenu) - 1, 5)
-        self.assertEqual(self.effectifs[1:], [["/", "3", "3"], ["/blog/", "2", "2"]])
+        _, inventaire, contenu = self.lancer("--par-section", "1")  # 6 URLs, seuil 1 000
+        self.assertEqual(len(contenu) - 1, 6)
+        self.assertEqual(self.effectifs[1:], [["/", "4", "4"], ["/blog/", "2", "2"]])
 
     def lancer_sans_dormir(self):
         dormi = []

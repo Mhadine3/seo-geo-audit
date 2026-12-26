@@ -21,6 +21,9 @@ from .contenu import Page, analyser
 from .pages import calculer_compteurs, ecrire_contenu, resumer
 
 
+ANALYSE_IMPOSSIBLE = "analyse impossible"
+
+
 def _lire(chemin: Path) -> list[dict[str, str]]:
     with chemin.open(encoding="utf-8-sig", newline="") as fichier:
         return list(csv.DictReader(fichier))
@@ -38,11 +41,19 @@ def rejouer(dossier: Path, site: str) -> tuple[list[dict[str, str | int]], int]:
     pages: list[Page | None] = []
     for entree in entrees:
         page = None
-        if entree["fichier"] and not entree["erreur"]:
-            page = analyser(lire_page(pages_dir, entree["fichier"]), entree["encodage"] or None)
+        erreur = entree["erreur"]
+        # Une page reçue mais jamais analysée (« analyse impossible ») est réanalysée : c'est
+        # le cas où l'archive sert le plus. Si l'analyse échoue encore, la ligne reste telle quelle.
+        if entree["fichier"] and (not erreur or erreur.startswith(ANALYSE_IMPOSSIBLE)):
+            try:
+                page = analyser(lire_page(pages_dir, entree["fichier"]), entree["encodage"] or None)
+                erreur = ""
+            except Exception:  # même garde que la collecte : une page ne doit pas tout arrêter
+                if not erreur:
+                    raise
         lignes.append({
             "url": entree["url"], "section": sections[entree["url"]],
-            "statut_http": entree["statut_http"], "erreur": entree["erreur"],
+            "statut_http": entree["statut_http"], "erreur": erreur,
             "url_finale": entree["url_finale"] if page else "",
         })
         pages.append(page)

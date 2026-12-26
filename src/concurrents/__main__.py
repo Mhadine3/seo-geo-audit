@@ -34,7 +34,7 @@ from pathlib import Path
 from statistics import median
 
 from ..collecte.anti_robot import LIBELLE as ANTI_ROBOT
-from ..collecte.client import DELAI_DEFAUT, ECHEC_LOCAL, Cadence, ClientPoli
+from ..collecte.client import DELAI_DEFAUT, ECHEC_LOCAL, Cadence, ClientPoli, domaine
 from ..collecte.echantillon import PAR_SECTION, echantillonner, ecrire_effectifs
 from ..collecte.archive import Archive
 from ..collecte.decouverte import decouvrir, sections
@@ -52,7 +52,7 @@ CLIENT = "site client"
 COLONNES = [
     "cercle", "site", "position", "source", "statut",
     "pages_listees", "pages_exclues_langue", "pages_retenues", "pages_analysees", "mots_median",
-    "remarque",
+    "reponses_429", "remarque",
 ]
 # Le texte d'une longue page dépasse la limite par défaut du module csv (131 072 caractères).
 csv.field_size_limit(2**31 - 1)  # maximum accepté sous Windows
@@ -301,11 +301,13 @@ def main(argv: list[str] | None = None) -> int:
     def lancer(fiche: dict) -> dict:
         site = str(fiche["site"])
         print(f"=== début : {site} ({fiche['cercle']})", flush=True)
+        url = f"{options.schema}://{site}/"
         try:
-            return analyser_site(f"{options.schema}://{site}/", site.replace(":", "_"),
-                                 racine / site.replace(":", "_"), options, cadence)
+            bilan = analyser_site(url, site.replace(":", "_"),
+                                  racine / site.replace(":", "_"), options, cadence)
         except (Exception, SystemExit) as erreur:  # n'arrête pas les autres sites
-            return {"statut": "non collecté", "remarque": f"{type(erreur).__name__} : {erreur}"}
+            bilan = {"statut": "non collecté", "remarque": f"{type(erreur).__name__} : {erreur}"}
+        return {**bilan, "reponses_429": cadence.reponses_429(domaine(url))}
 
     a_collecter = [f for f in sites if not f["ecart"] and f["site"] not in ancien]
     statuts: Counter[str] = Counter()

@@ -102,6 +102,14 @@ class Cadence:
         self._verrous: dict[str, threading.Lock] = {}
         self._derniere: dict[str, float] = {}
         self._recul: dict[str, float] = {}  # domaine -> délai porté par les 429 déjà reçus
+        self._429: dict[str, int] = {}  # domaine -> réponses HTTP 429 reçues
+
+    def noter_429(self, cle: str) -> None:
+        """Compte une réponse 429. Sous `verrou(cle)`."""
+        self._429[cle] = self._429.get(cle, 0) + 1
+
+    def reponses_429(self, cle: str) -> int:
+        return self._429.get(cle, 0)
 
     def recul(self, cle: str) -> float:
         return self._recul.get(cle, 0.0)
@@ -168,6 +176,8 @@ class ClientPoli:
             if reponse.status_code != 429 and not (reponse.status_code == 503 and demande):
                 return reponse
             # Le serveur demande de ralentir : le délai du domaine double, puis on attend.
+            if reponse.status_code == 429:
+                self._cadence.noter_429(cle)
             self._cadence.doubler(cle, self.delai_pour(url))
             attente = _attente_demandee(demande)
             if attente is None:

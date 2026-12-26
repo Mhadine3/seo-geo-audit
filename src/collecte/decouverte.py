@@ -1,4 +1,5 @@
-"""Découverte des URLs d'un site : le sitemap s'il existe, sinon les liens de la page de départ.
+"""Découverte des URLs d'un site : les sitemaps, puis les liens de la page de départ que les
+sitemaps ne listent pas (tous les liens à défaut de sitemap).
 
 La page de départ, lue ici, est gardée (`Decouverte.depart_html`) : le passage unique en extrait
 le contenu sans la redemander.
@@ -73,6 +74,22 @@ def normaliser(url: str) -> str | None:
 
 def _hote(url: str) -> str:
     return (urlsplit(url).hostname or "").removeprefix("www.")
+
+
+def _cle(url: str) -> tuple[str, str, str]:
+    """Clé de comparaison : hôte sans `www.`, chemin sans barre finale, paramètres. http et
+    https ne se distinguent pas."""
+    parties = urlsplit(normaliser(url) or url)
+    return _hote(url), parties.path.rstrip("/"), parties.query
+
+
+def _deja_listee(lien: str, listees: set[tuple[str, str, str]]) -> bool:
+    """Le lien est déjà au sitemap, sous une autre écriture ou avec des paramètres en plus.
+    Un lien avec paramètres dont l'adresse nue n'y est pas reste à suivre."""
+    if normaliser(lien) is None:
+        return False
+    hote, chemin, requete = _cle(lien)
+    return (hote, chemin, requete) in listees or bool(requete and (hote, chemin, "") in listees)
 
 
 def meme_site(url_a: str, url_b: str) -> bool:
@@ -177,9 +194,11 @@ def decouvrir(
         attendus.update(enfants)
         a_lire += enfants
 
-    # Un sitemap qui liste des pages du site suffit : les liens ne sont suivis qu'à défaut.
+    # Sitemap présent : ses pages, puis les liens de la page de départ que le sitemap ne liste pas.
     if any(normaliser(u) and meme_site(normaliser(u), depart) for u in du_sitemap):
-        candidates, resultat.source = [depart, *du_sitemap], "sitemap"
+        listees = {_cle(u) for u in [depart, *du_sitemap] if normaliser(u)}
+        absents = [l for l in liens if not _deja_listee(l, listees)]
+        candidates, resultat.source = [depart, *du_sitemap, *absents], "sitemap"
     else:
         candidates, resultat.source = [depart, *liens], "liens de la page de départ"
     vues: set[str] = set()
