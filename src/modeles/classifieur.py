@@ -1,6 +1,8 @@
 """Classifieur de type de page : TF-IDF (uni + bigrammes) + régression logistique.
 
-La règle passe d'abord, le modèle ne décide que des pages sans règle (`classer`). Un modèle
+La règle passe d'abord, le modèle ne décide que des pages sans règle (`classer`). Si la colonne
+`sitemap_origine` est présente, le type déclaré par le sitemap (`sitemaps.py`) passe avant les
+autres règles, sauf « accueil », « autre » et les index de dossier connus. Un modèle
 par langue : sur le chemin modèle, le routeur (`langue.py`) détecte la langue de la page et
 choisit le modèle ; les règles, structurelles, sont communes à toutes les langues. L'accueil est
 reconnu par son URL seulement : son texte ressemble à celui d'une page de service ou de
@@ -29,7 +31,8 @@ from sklearn.pipeline import Pipeline
 
 from ..extraction.tfidf import Analyseur, ConfigTfidf
 from .langue import LANGUE_DEFAUT, router
-from .regles import TYPES, etiqueter
+from .regles import _CATEGORIE, _EDITORIAL, _PRODUIT, _segments, TYPES, etiqueter
+from .sitemaps import type_declare
 
 NON_CLASSEE = "non classée"  # page sans texte : le modèle n'a rien à lire
 # Réglages fixés d'avance, sans recherche, pour les deux langues : C = 1, min_df = 5, poids
@@ -125,14 +128,24 @@ def predire(modele, pages: pd.DataFrame) -> pd.DataFrame:
 
 
 def classer(modeles, pages: pd.DataFrame) -> pd.DataFrame:
-    """Colonnes `type`, `source` (« règle » ou « modèle »), `confiance` (modèle seul) et, pour
+    """Colonnes `type`, `source` (« sitemap », « règle » ou « modèle »), `confiance` (modèle seul) et, pour
     les pages décidées par le modèle, `langue`, `modele` et `repli` (voir `langue.router`).
 
     `modeles` : {code de langue: modèle}, ou un modèle seul (pris comme modèle par défaut).
     """
     if not isinstance(modeles, dict):
         modeles = {LANGUE_DEFAUT: modeles}
-    regles = pd.Series([etiqueter(p) or "" for p in pages.to_dict("records")], index=pages.index)
+    enregistrements = pages.to_dict("records")
+    regles = pd.Series([etiqueter(p) or "" for p in enregistrements], index=pages.index)
+    # Type déclaré par le sitemap d'origine, seulement si la colonne est là. « accueil » et
+    # « autre » restent aux règles ; un index de dossier connu (/shop/ dans product-sitemap.xml)
+    # aussi : le sitemap ne décide pas.
+    declares = pd.Series("", index=pages.index)
+    if "sitemap_origine" in pages.columns:
+        for ligne, page, regle in zip(pages.index, enregistrements, regles):
+            dossier_connu = (_segments(page["url"]) or [""])[-1] in _CATEGORIE | _PRODUIT | _EDITORIAL
+            if regle not in ("accueil", "autre") and not dossier_connu:
+                declares[ligne] = type_declare(page["sitemap_origine"]) or ""
     resultat = pd.DataFrame(
         {"type": NON_CLASSEE, "source": "", "confiance": float("nan"),
          "langue": "", "modele": "", "repli": ""},
@@ -141,6 +154,10 @@ def classer(modeles, pages: pd.DataFrame) -> pd.DataFrame:
     avec_regle = regles != ""
     resultat.loc[avec_regle, "type"] = regles[avec_regle]
     resultat.loc[avec_regle, "source"] = "règle"
+    par_sitemap = declares != ""
+    resultat.loc[par_sitemap, "type"] = declares[par_sitemap]
+    resultat.loc[par_sitemap, "source"] = "sitemap"
+    avec_regle = avec_regle | par_sitemap
 
     lisibles = pages["mots"].astype(int) > 0
     chemin_modele = ~avec_regle & lisibles

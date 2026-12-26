@@ -201,6 +201,13 @@ def _predire(contenu: Path) -> int:
 
     site = _lire(contenu).drop(columns=COLONNES + _ANCIENNES, errors="ignore")
     analysees = site[site["mots"] != ""]
+    inventaire = contenu.with_name(f"inventaire_{contenu.stem.removeprefix('contenu_')}.csv")
+    try:  # sitemap d'origine de chaque URL ; la colonne n'est pas ajoutée au contenu
+        origines = _lire(inventaire).drop_duplicates("url").set_index("url")["sitemap_origine"]
+        analysees = analysees.assign(sitemap_origine=analysees["url"].map(origines).fillna(""))
+    except (OSError, KeyError):
+        print(f"Inventaire ou colonne sitemap_origine absents ({inventaire}) : "
+              "le type déclaré par le sitemap n'est pas utilisé.")
     predictions = classer(modeles, analysees)
     ajouts = pd.DataFrame("", index=site.index, columns=COLONNES)  # vide = page non analysée
     ajouts.loc[analysees.index, "type_de_page"] = predictions["type"]
@@ -219,6 +226,8 @@ def _predire(contenu: Path) -> int:
     for type_page, nombre in predictions["type"].value_counts().items():
         print(f"  {nombre:>6}  {type_page}")
     chemin_modele = predictions["source"] == "modèle"
+    print(f"Pages décidées par le sitemap : {int((predictions['source'] == 'sitemap').sum())} / {len(analysees)}")
+    print(f"Pages décidées par une règle : {int((predictions['source'] == 'règle').sum())} / {len(analysees)}")
     print(f"Pages décidées par un modèle : {int(chemin_modele.sum())} / {len(analysees)}")
     for langue, nombre in predictions.loc[chemin_modele, "modele"].value_counts().items():
         print(f"  {nombre:>6}  modèle {langue}")

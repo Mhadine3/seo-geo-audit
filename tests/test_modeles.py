@@ -20,7 +20,9 @@ from src.modeles.classifieur import (
     NON_CLASSEE, _pipeline, classer, domaine, evaluer, predire, separer, textes,
 )
 from src.modeles import langue
+from src.modeles import regles
 from src.modeles.regles import etiqueter
+from src.modeles.sitemaps import type_declare
 
 FRANCAIS = ("Notre savon artisanal est fabriqué à la main dans notre atelier avec des huiles "
             "végétales, du beurre de karité et du lait d'ânesse. Il nettoie la peau en douceur, "
@@ -174,6 +176,117 @@ class TestPrediction(unittest.TestCase):
         pd.testing.assert_frame_equal(apres[avant.columns], avant, check_dtype=False)
         self.assertEqual(list(apres["type_de_page"]), ["produit", NON_CLASSEE, ""])
         self.assertEqual(list(apres["type_source"]), ["règle", "", ""])
+
+
+class TestTypeDeclareParLeSitemap(unittest.TestCase):
+    """Étape 004 : le nom du sitemap d'origine déclare le type ; `etiqueter` ne le voit jamais."""
+
+    def setUp(self):
+        corpus = pd.DataFrame(
+            [page("https://x.fr", f"ajouter panier livraison taille {i}") for i in range(5)]
+            + [page("https://x.fr", f"auteur publié lecture article {i}") for i in range(5)]
+        )
+        self.modele = _pipeline().set_params(tfidf__min_df=1).fit(
+            textes(corpus), ["produit"] * 5 + ["éditorial"] * 5
+        )
+
+    def test_noms_de_sitemap(self):  # test 1
+        d = "https://x.fr/"
+        attendu = {
+            "product_cat-sitemap.xml": "catégorie", "product_cat-sitemap2.xml": "catégorie",
+            "product_cat_sitemap.xml": "catégorie", "product_cat.xml": "catégorie",
+            "sitemap_collections_1.xml": "catégorie",
+            "product-sitemap.xml": "produit", "product-sitemap3.xml": "produit",
+            "wp-sitemap-posts-product-1.xml": "produit", "sitemap_products_2.xml": "produit",
+            "post-sitemap.xml": "éditorial", "post-sitemap2.xml": "éditorial",
+            "wp-sitemap-posts-post-1.xml": "éditorial", "sitemap_blogs_1.xml": "éditorial",
+            "product_tag-sitemap.xml": None, "category-sitemap.xml": None,
+            "page-sitemap.xml": None, "sitemap.xml": None, "sitemap_pages_1.xml": None,
+            "sitemap_products.xml": None,
+        }
+        for nom, type_page in attendu.items():
+            self.assertEqual(type_declare(d + nom), type_page, nom)
+        # paramètres ignorés, chemin ignoré, casse ignorée
+        self.assertEqual(type_declare(d + "sitemap_products_1.xml?from=1&to=2"), "produit")
+        self.assertEqual(type_declare(d + "a/b/Product-Sitemap.xml"), "produit")
+        for vide in ("", None, "liens de la page de départ", "page de départ"):
+            self.assertIsNone(type_declare(vide))
+
+    def classer(self, url, sitemap, texte="panier taille"):
+        pages = pd.DataFrame([page(url, texte, sitemap_origine=sitemap)])
+        resultat = classer(self.modele, pages)
+        return resultat["type"].iloc[0], resultat["source"].iloc[0]
+
+    def test_fiche_sous_shop_issue_d_un_sitemap_produit(self):  # test 2
+        self.assertEqual(self.classer("https://x.fr/shop/x/savon/", "https://x.fr/product-sitemap.xml"),
+                         ("produit", "sitemap"))
+        self.assertEqual(self.classer("https://x.fr/boutique/savon-rose-100g/", "https://x.fr/product-sitemap2.xml"),
+                         ("produit", "sitemap"))
+        # même adresse sans type déclaré : l'ancienne règle « shop = catégorie » s'applique
+        self.assertEqual(self.classer("https://x.fr/shop/x/savon/", "https://x.fr/page-sitemap.xml"),
+                         ("catégorie", "règle"))
+
+    def test_index_de_dossier_connu_reste_aux_regles(self):  # test 3
+        self.assertEqual(self.classer("https://x.fr/shop/", "https://x.fr/product-sitemap.xml"),
+                         ("catégorie", "règle"))
+        self.assertEqual(self.classer("https://x.fr/blog/", "https://x.fr/product-sitemap.xml"),
+                         ("catégorie", "règle"))
+
+    def test_accueil_et_autre_restent_aux_regles(self):  # test 4
+        sitemap = "https://x.fr/product-sitemap.xml"
+        self.assertEqual(self.classer("https://x.fr/panier", sitemap), ("autre", "règle"))
+        self.assertEqual(self.classer("https://x.fr/", sitemap), ("accueil", "règle"))
+        self.assertEqual(self.classer("https://x.fr/contact", "https://x.fr/post-sitemap.xml"), ("autre", "règle"))
+
+    def test_sans_la_colonne_resultats_identiques(self):  # test 5
+        urls = ["https://x.fr/", "https://x.fr/shop/a/b/", "https://x.fr/shop/", "https://x.fr/blog/a",
+                "https://x.fr/panier", "https://x.fr/a", "https://x.fr/services/a"]
+        sans = pd.DataFrame([page(u, "panier taille") for u in urls])
+        attendu = [etiqueter(p) or predire(self.modele, pd.DataFrame([p]))["type"].iloc[0]
+                   for p in sans.to_dict("records")]
+        resultat = classer(self.modele, sans)
+        self.assertEqual(list(resultat["type"]), attendu)
+        self.assertNotIn("sitemap", set(resultat["source"]))
+        for vide in ("", "https://x.fr/sitemap.xml", "liens de la page de départ"):  # colonne sans type déclaré
+            avec = sans.assign(sitemap_origine=vide)
+            pd.testing.assert_frame_equal(classer(self.modele, avec), resultat)
+
+    def test_etiqueter_ne_voit_jamais_le_sitemap(self):  # test 6
+        self.assertNotIn("sitemap", open(regles.__file__, encoding="utf-8").read().lower())
+        p = page("https://x.fr/shop/x/savon/")
+        self.assertEqual(etiqueter({**p, "sitemap_origine": "https://x.fr/product-sitemap.xml"}), etiqueter(p))
+        self.assertEqual(etiqueter(p), "catégorie")  # l'étiquette d'entraînement ne change pas
+
+    def test_predire_joint_l_inventaire_sans_ajouter_la_colonne(self):
+        with tempfile.TemporaryDirectory() as dossier:
+            racine = Path(dossier)
+            contenu, modele = racine / "contenu_x.csv", racine / "m.joblib"
+            avant = pd.DataFrame([page("https://x.fr/shop/a/savon/", "ajouter panier"),
+                                  page("https://x.fr/shop/", "ajouter panier"),
+                                  page("https://x.fr/b", "auteur publié", mots="")])
+            avant.to_csv(contenu, index=False)
+            pd.DataFrame({"url": avant["url"], "sitemap_origine": ["https://x.fr/product-sitemap.xml"] * 3}
+                         ).to_csv(racine / "inventaire_x.csv", index=False)
+            joblib.dump({"modele": self.modele, "sklearn": sklearn.__version__}, modele)
+            with mock.patch.object(cli, "MODELE", modele), \
+                    mock.patch.object(cli, "MODELE_FR", racine / "absent.joblib"), \
+                    contextlib.redirect_stdout(io.StringIO()) as sortie:
+                self.assertEqual(cli.main(["predire", "--contenu", str(contenu)]), 0)
+            apres = cli._lire(contenu)
+            self.assertEqual(list(apres.columns), [*avant.columns, *cli.COLONNES])  # pas de sitemap_origine
+            self.assertEqual(list(apres["type_source"]), ["sitemap", "règle", ""])
+            self.assertEqual(list(apres["type_de_page"]), ["produit", "catégorie", ""])
+            self.assertIn("Pages décidées par le sitemap : 1 / 2", sortie.getvalue())
+            contenu_seul = racine / "sous" / "contenu_y.csv"  # sans inventaire : comportement actuel
+            contenu_seul.parent.mkdir()
+            avant.to_csv(contenu_seul, index=False)
+            joblib.dump({"modele": self.modele, "sklearn": sklearn.__version__}, modele)
+            with mock.patch.object(cli, "MODELE", modele), \
+                    mock.patch.object(cli, "MODELE_FR", racine / "absent.joblib"), \
+                    contextlib.redirect_stdout(io.StringIO()) as sortie:
+                self.assertEqual(cli.main(["predire", "--contenu", str(contenu_seul)]), 0)
+            self.assertIn("absents", sortie.getvalue())
+            self.assertEqual(list(cli._lire(contenu_seul)["type_source"]), ["règle", "règle", ""])
 
 
 class TestRouteurDeLangue(unittest.TestCase):
