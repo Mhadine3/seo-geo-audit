@@ -20,6 +20,9 @@ from bs4 import BeautifulSoup
 from .client import TAILLE_MAX, ClientPoli, CollecteErreur
 
 SITEMAPS_USUELS = ("/sitemap.xml", "/sitemap_index.xml", "/wp-sitemap.xml")
+# Origine d'une URL qui ne vient d'aucun sitemap (colonne `sitemap_origine` de l'inventaire).
+ORIGINE_DEPART = "page de départ"
+ORIGINE_LIENS = "liens de la page de départ"
 
 _LOCALE = re.compile(r"[a-z]{2}([-_][a-z]{2})?", re.IGNORECASE)
 _RESSOURCE = re.compile(
@@ -37,6 +40,8 @@ class Decouverte:
     source: str = ""  # « sitemap » ou « liens de la page de départ »
     depart: str = ""  # URL de départ après redirection
     depart_html: bytes | None = None  # corps de la page de départ, déjà téléchargé
+    # URL -> adresse du premier sitemap qui la liste, sinon ORIGINE_DEPART ou ORIGINE_LIENS.
+    origines: dict[str, str] = field(default_factory=dict)
 
 
 def normaliser(url: str) -> str | None:
@@ -118,6 +123,7 @@ def decouvrir(
         resultat.avertissements.append(f"page de départ non lue — {erreur}")
     resultat.depart = depart
     du_sitemap: list[str] = []
+    origine_de: dict[str, str] = {}  # URL normalisée -> premier sitemap qui la liste
 
     declares = client.robots(depart).sitemaps
     a_lire = [urljoin(depart, s) for s in declares] or [urljoin(depart, SITEMAPS_USUELS[0])]
@@ -146,6 +152,8 @@ def decouvrir(
             continue
         resultat.sitemaps_lus += 1
         du_sitemap += pages
+        for page in pages:
+            origine_de.setdefault(normaliser(page) or page, adresse)
         a_lire += enfants
 
     # Un sitemap qui liste des pages du site suffit : les liens ne sont suivis qu'à défaut.
@@ -161,6 +169,9 @@ def decouvrir(
         vues.add(url)
         if client.robots(url).autorise(url):
             resultat.urls.append(url)
+            resultat.origines[url] = (
+                origine_de.get(url) if resultat.source == "sitemap" else None
+            ) or (ORIGINE_DEPART if url == depart else ORIGINE_LIENS)
         else:
             resultat.interdites += 1
     return resultat

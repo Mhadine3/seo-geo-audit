@@ -2,7 +2,7 @@
 
 Passage unique : découverte des URLs (le sitemap s'il existe, sinon les liens de la page de
 départ), puis contenu de chaque page extrait à sa première visite. Écrit l'inventaire
-(url, section, statut HTTP constaté) et le CSV de contenu.
+(url, section, statut HTTP constaté, sitemap d'origine) et le CSV de contenu.
 """
 
 from __future__ import annotations
@@ -63,9 +63,11 @@ def main(argv: list[str] | None = None) -> int:
     par_section = sections(decouverte.urls)
     with inventaire.open("w", newline="", encoding="utf-8") as fichier:
         ecrivain = csv.writer(fichier)
-        ecrivain.writerow(["url", "section", "statut_http"])
+        ecrivain.writerow(["url", "section", "statut_http", "sitemap_origine"])
         for page in decouverte.urls:  # statut vide : URL au-delà de --max-pages, non visitée
-            ecrivain.writerow([page, par_section[page], statuts.get(page, "")])
+            ecrivain.writerow(
+                [page, par_section[page], statuts.get(page, ""), decouverte.origines[page]]
+            )
     compte = Counter(statuts.get(u) or "non visitée" for u in decouverte.urls)
     print("Statuts HTTP : " + ", ".join(f"{s} = {n}" for s, n in compte.most_common()))
 

@@ -146,14 +146,16 @@ class TestSiteLocal(unittest.TestCase):
     def test_passage_unique_part_du_sitemap(self):
         code, inventaire, contenu = self.lancer()
         self.assertEqual(code, 0)
-        self.assertEqual(inventaire[0], ["url", "section", "statut_http"])
+        self.assertEqual(inventaire[0], ["url", "section", "statut_http", "sitemap_origine"])
         # Sitemap présent : /sans-head, lié depuis l'accueil mais absent du sitemap, n'est pas suivi.
+        # Origine : le premier sitemap qui liste l'URL (/blog/a est dans s1 et s2).
+        s1, s2 = f"{self.base}/s1.xml", f"{self.base}/s2.xml.gz"
         self.assertCountEqual(inventaire[1:], [
-            [f"{self.base}/", "/", "200"],
-            [f"{self.base}/blog/a", "/blog/", "200"],
-            [f"{self.base}/blog/b", "/blog/", "200"],
-            [f"{self.base}/ancienne", "/", "301"],
-            [f"{self.base}/disparue", "/", "404"],
+            [f"{self.base}/", "/", "200", s1],
+            [f"{self.base}/blog/a", "/blog/", "200", s1],
+            [f"{self.base}/blog/b", "/blog/", "200", s1],
+            [f"{self.base}/ancienne", "/", "301", s2],
+            [f"{self.base}/disparue", "/", "404", s2],
         ])
         self.assertEqual(len(contenu) - 1, 5)  # une ligne de contenu par URL
         requetes = [(m, c) for m, c, _ in self.requetes]
@@ -166,12 +168,22 @@ class TestSiteLocal(unittest.TestCase):
     def test_sans_sitemap_les_liens_de_l_accueil(self):
         self.pages["/robots.txt"] = (200, b"User-agent: *\nDisallow: /prive")
         _, inventaire, _ = self.lancer()
-        self.assertCountEqual([l[0] for l in inventaire[1:]], [f"{self.base}/", f"{self.base}/sans-head"])
+        self.assertCountEqual([(l[0], l[3]) for l in inventaire[1:]], [
+            (f"{self.base}/", "page de départ"), (f"{self.base}/sans-head", "liens de la page de départ"),
+        ])
         self.assertEqual([c for _, c, _ in self.requetes].count("/"), 1)  # accueil lu une fois
+
+    def test_accueil_hors_sitemap(self):
+        self.pages["/s1.xml"] = (200, self.pages["/s1.xml"][1].replace(f"<loc>{self.base}/</loc>".encode(), b""))
+        _, inventaire, _ = self.lancer()
+        origines = {l[0]: l[3] for l in inventaire[1:]}
+        self.assertEqual(origines[f"{self.base}/"], "page de départ")
+        self.assertTrue(all(origines.values()))  # origine remplie pour chaque URL
 
     def test_max_pages_garde_toutes_les_urls(self):
         _, inventaire, contenu = self.lancer("--max-pages", "1")
         self.assertEqual(len(inventaire) - 1, 5)
+        self.assertTrue(all(l[3] for l in inventaire[1:]))  # origine aussi pour les non visitées
         self.assertEqual(sorted(l[2] for l in inventaire[1:]), [""] * 4 + ["200"])
         self.assertEqual(len(contenu) - 1, 1)
 
