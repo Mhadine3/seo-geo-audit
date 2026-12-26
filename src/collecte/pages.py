@@ -70,6 +70,7 @@ AIDE_PAR_SECTION = ("URLs gardées au plus par section, réparties sur toute la 
                     "petites sections entières (défaut : %(default)s)")
 REFUS_MAX = 5  # refus ou pannes consécutifs avant de laisser le site tranquille
 ARRET_ANTI_ROBOT = f"non visitée (arrêt : {ANTI_ROBOT})"
+ARRET_429 = "non visitée (arrêt : 429 persistant)"
 
 journal = logging.getLogger("collecte.pages")
 
@@ -153,7 +154,11 @@ def collecter(
             except KeyboardInterrupt:
                 statut, erreur = connu, "non visitée (interruption)"
                 interrompu = erreur
-            suspect = page is None and statut in ("", "403", "429", "500", "502", "503", "504")
+            if statut == "429" and page is None:
+                # Le client a déjà attendu et relancé (recul sur 429) : inutile d'insister.
+                interrompu = ARRET_429
+                journal.error("%s : 429 persistant, arrêt de la collecte sur ce site", url)
+            suspect = page is None and statut in ("", "403", "500", "502", "503", "504")
             refus = refus + 1 if suspect else 0
             if refus == REFUS_MAX:
                 interrompu = "non visitée (arrêt après refus répétés)"

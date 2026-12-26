@@ -2,12 +2,14 @@
 
 import contextlib
 import csv
+import email.utils
 import gzip
 import io
 import tempfile
 import threading
 import time
 import unittest
+from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
@@ -158,6 +160,81 @@ class TestLangue(unittest.TestCase):
         self.assertEqual(sans_filtre["/fr/p/"], (480, 200))
 
 
+class TestRecul429(unittest.TestCase):
+    """Sans réseau : la session est simulée et `time.sleep` enregistre les attentes sans dormir."""
+
+    def client(self, *reponses):
+        client = ClientPoli(delai=1.0)
+        file = list(reponses)
+        client._session.request = mock.Mock(side_effect=lambda *a, **k: file.pop(0) if len(file) > 1 else file[0])
+        return client
+
+    @staticmethod
+    def reponse(statut, **entetes):
+        return mock.MagicMock(status_code=statut, headers=entetes)
+
+    def attentes(self, client, url="https://a.example/p"):
+        dormi = []
+        # Le temps ne passe pas : la cadence est neutralisée pour ne relever que les reculs.
+        with (mock.patch("src.collecte.client.time.sleep", side_effect=dormi.append),
+              mock.patch.object(Cadence, "attendre")):
+            reponse = client._requete("GET", url)
+        return reponse, dormi
+
+    def test_429_puis_200_attend_30_s_et_double_le_delai(self):  # test 4
+        client = self.client(self.reponse(429), self.reponse(200))
+        reponse, attentes = self.attentes(client)
+        self.assertEqual(reponse.status_code, 200)
+        self.assertEqual(attentes, [30])
+        self.assertEqual(client.delai_pour("https://a.example/"), 2.0)
+        self.assertEqual(client._session.request.call_count, 2)
+
+    def test_retry_after_en_secondes_et_en_date_http(self):  # test 5
+        client = self.client(self.reponse(429, **{"Retry-After": "7"}), self.reponse(200))
+        self.assertEqual(self.attentes(client)[1], [7])
+        date = email.utils.format_datetime(datetime.now(timezone.utc) + timedelta(seconds=45), usegmt=True)
+        client = self.client(self.reponse(503, **{"Retry-After": date}), self.reponse(200))
+        reponse, attentes = self.attentes(client)
+        self.assertEqual(reponse.status_code, 200)
+        self.assertEqual(len(attentes), 1)
+        self.assertTrue(43 <= attentes[0] <= 45, attentes)
+
+    def test_503_sans_retry_after_n_est_pas_un_recul(self):
+        client = self.client(self.reponse(503))
+        reponse, attentes = self.attentes(client)
+        self.assertEqual((reponse.status_code, attentes, client._session.request.call_count), (503, [], 1))
+
+    def test_retry_after_au_dela_de_600_s_arrete_sans_attendre(self):  # test 5
+        client = self.client(self.reponse(429, **{"Retry-After": "601"}), self.reponse(200))
+        reponse, attentes = self.attentes(client)
+        self.assertEqual((reponse.status_code, attentes), (429, []))
+        self.assertEqual(client._session.request.call_count, 1)  # aucune relance
+
+    def test_429_permanent_30_60_120_puis_abandon(self):  # test 6
+        client = self.client(self.reponse(429))
+        reponse, attentes = self.attentes(client)
+        self.assertEqual((reponse.status_code, attentes), (429, [30, 60, 120]))
+        self.assertEqual(client._session.request.call_count, 4)  # première requête + 3 relances
+        self.assertEqual(client.delai_pour("https://a.example/"), 8.0)  # 1 → 2 → 4 → 8, plafond 8
+
+    def test_le_recul_d_un_domaine_ne_ralentit_pas_un_autre(self):  # test 7
+        cadence = Cadence()
+        a, b = ClientPoli(1.0, cadence), ClientPoli(1.0, cadence)
+        a._session.request = mock.Mock(side_effect=[self.reponse(429), self.reponse(200)])
+        with mock.patch("src.collecte.client.time.sleep"), mock.patch.object(Cadence, "attendre"):
+            a._requete("GET", "https://a.example/")
+        self.assertEqual(b.delai_pour("https://a.example/"), 2.0)  # même cadence partagée : le domaine a reculé
+        self.assertEqual(b.delai_pour("https://b.example/"), 1.0)  # un autre domaine, non
+
+    def test_le_recul_ne_descend_jamais_sous_le_crawl_delay(self):
+        client = ClientPoli(1.0)
+        client._crawl_delay["a.example"] = 10.0
+        client._session.request = mock.Mock(side_effect=[self.reponse(429), self.reponse(200)])
+        with mock.patch("src.collecte.client.time.sleep"), mock.patch.object(Cadence, "attendre"):
+            client._requete("GET", "https://a.example/")
+        self.assertEqual(client.delai_pour("https://a.example/"), 10.0)
+
+
 class TestAntiRobot(unittest.TestCase):
     def test_pages_de_blocage_reconnues(self):
         self.assertEqual(verification_anti_robot(
@@ -223,6 +300,8 @@ class TestSiteLocal(unittest.TestCase):
                 if self.command == "HEAD" and self.path == "/sans-head":
                     statut = 405
                 self.send_response(statut)
+                for nom, valeur in getattr(test, "entetes", {}).get(self.path, {}).items():
+                    self.send_header(nom, valeur)
                 if statut == 301:
                     self.send_header("Location", "/")
                 if corps.startswith(b"<html"):
@@ -359,6 +438,33 @@ class TestSiteLocal(unittest.TestCase):
         _, inventaire, contenu = self.lancer("--par-section", "1")  # 5 URLs, seuil 1 000
         self.assertEqual(len(contenu) - 1, 5)
         self.assertEqual(self.effectifs[1:], [["/", "3", "3"], ["/blog/", "2", "2"]])
+
+    def lancer_sans_dormir(self):
+        dormi = []
+        with (mock.patch("src.collecte.client.time.sleep", side_effect=dormi.append),
+              mock.patch.object(Cadence, "attendre")):
+            _, _, contenu = self.lancer()
+        return contenu, dormi
+
+    def test_429_permanent_arrete_le_site_tout_de_suite(self):  # test 6
+        self.pages["/blog/a"] = (429, b"")
+        contenu, attentes = self.lancer_sans_dormir()
+        demandes = [c for _, c, _ in self.requetes]
+        self.assertEqual(attentes, [30, 60, 120])
+        self.assertEqual(demandes.count("/blog/a"), 4)
+        self.assertNotIn("/blog/b", demandes)  # aucune requête après l'arrêt
+        erreurs = {l[0].removeprefix(self.base): l[3] for l in contenu[1:]}
+        self.assertEqual(erreurs["/blog/a"], "HTTP 429")
+        for chemin in ("/blog/b", "/ancienne", "/disparue"):
+            self.assertEqual(erreurs[chemin], "non visitée (arrêt : 429 persistant)")
+
+    def test_retry_after_de_601_s_arrete_le_site(self):  # test 5
+        self.pages["/blog/a"] = (429, b"")
+        self.entetes = {"/blog/a": {"Retry-After": "601"}}
+        contenu, attentes = self.lancer_sans_dormir()
+        demandes = [c for _, c, _ in self.requetes]
+        self.assertEqual((attentes, demandes.count("/blog/a")), ([], 1))
+        self.assertNotIn("/blog/b", demandes)
 
     def test_verification_anti_robot_en_200_arrete_le_site(self):
         self.pages["/blog/a"] = (200, b"<html><head><title>Just a moment...</title></head></html>")

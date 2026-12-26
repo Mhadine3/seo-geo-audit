@@ -4,6 +4,13 @@ Cadence tenue domaine par domaine : au moins DELAI_MIN secondes entre deux requ�
 même domaine ; un Crawl-delay plus long déclaré par son robots.txt s'applique à ce domaine.
 Plusieurs clients (un par site, sites collectés en parallèle) peuvent partager une même
 `Cadence` : la règle vaut alors pour toutes leurs requêtes réunies.
+
+Recul sur 429 (ou 503 avec Retry-After) : attente de ce que le serveur indique (secondes ou date
+HTTP), sinon 30, 60 puis 120 s ; trois relances au plus sur la même URL ; à chaque déclenchement
+le délai du domaine double (1, 2, 4, 8 s, plafond 8 s) jusqu'à la fin de l'exécution, sans jamais
+passer sous le Crawl-delay. Un Retry-After de plus de 600 s n'est pas attendu. Les valeurs
+30/60/120, le doublement et les plafonds sont des choix de conception, pas des mesures. Un 429
+qui subsiste est rendu à l'appelant, qui arrête le site.
 """
 
 from __future__ import annotations
@@ -12,6 +19,8 @@ import re
 import threading
 import time
 from dataclasses import dataclass
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from urllib.parse import urljoin, urlsplit
 
 import requests
@@ -27,7 +36,9 @@ TAILLE_MAX = 50 * 1024 * 1024  # limite du protocole sitemap
 REDIRECTIONS_MAX = 5
 TYPES_HTML = ("text/html", "application/xhtml+xml")
 ESSAIS_RESEAU = 2  # une coupure passagère ne doit pas faire perdre un site
-ATTENTE_MAX = 120  # au-delà, on n'attend pas un Retry-After
+ATTENTES_429 = (30, 60, 120)  # secondes, sans Retry-After : une par relance (choix de conception)
+RETRY_AFTER_MAX = 600  # au-delà, on n'attend pas : le site est arrêté
+RECUL_MAX = 8.0  # plafond du délai d'un domaine après des 429, secondes
 
 
 ECHEC_LOCAL = "connexion refusée par le proxy local, le site n'a pas été contacté"
@@ -65,6 +76,20 @@ def domaine(url: str) -> str:
     return (urlsplit(url).hostname or "").removeprefix("www.")
 
 
+def _attente_demandee(valeur: str) -> float | None:
+    """Secondes demandées par un Retry-After (nombre ou date HTTP), None s'il est absent ou illisible."""
+    valeur = valeur.strip()
+    if valeur.isdecimal():
+        return float(valeur)
+    try:
+        date = parsedate_to_datetime(valeur)
+    except (TypeError, ValueError, IndexError):
+        return None
+    if date.tzinfo is None:
+        date = date.replace(tzinfo=timezone.utc)
+    return max(0.0, (date - datetime.now(timezone.utc)).total_seconds())
+
+
 class Cadence:
     """Instant de la dernière requête par domaine, sûr entre fils d'exécution.
 
@@ -76,6 +101,14 @@ class Cadence:
         self._verrou = threading.Lock()
         self._verrous: dict[str, threading.Lock] = {}
         self._derniere: dict[str, float] = {}
+        self._recul: dict[str, float] = {}  # domaine -> délai porté par les 429 déjà reçus
+
+    def recul(self, cle: str) -> float:
+        return self._recul.get(cle, 0.0)
+
+    def doubler(self, cle: str, courant: float) -> None:
+        """Après un 429 : le délai du domaine double, plafonné à RECUL_MAX. Sous `verrou(cle)`."""
+        self._recul[cle] = min(RECUL_MAX, max(self._recul.get(cle, 0.0), courant) * 2)
 
     def verrou(self, cle: str) -> threading.Lock:
         with self._verrou:
@@ -100,8 +133,10 @@ class ClientPoli:
         self._session.headers["User-Agent"] = USER_AGENT
 
     def delai_pour(self, url: str) -> float:
-        """Délai appliqué au domaine de `url` : le plus long du délai demandé et du Crawl-delay."""
-        return max(self.delai, self._crawl_delay.get(domaine(url), 0.0))
+        """Délai du domaine de `url` : le plus long du délai demandé, du Crawl-delay et du recul
+        porté par les 429 reçus. Jamais sous le Crawl-delay, même au-delà de RECUL_MAX."""
+        cle = domaine(url)
+        return max(self.delai, self._crawl_delay.get(cle, 0.0), self._cadence.recul(cle))
 
     def _requete(self, methode: str, url: str) -> requests.Response:
         """Une requête, sans suivre les redirections, en respectant la cadence du domaine."""
@@ -110,7 +145,8 @@ class ClientPoli:
             return self._requete_cadencee(methode, url, cle)
 
     def _requete_cadencee(self, methode: str, url: str, cle: str) -> requests.Response:
-        for essai in range(ESSAIS_RESEAU):
+        coupures = relances = 0
+        while True:
             self._cadence.attendre(cle, self.delai_pour(url))
             try:
                 reponse = self._session.request(
@@ -120,26 +156,27 @@ class ClientPoli:
                 # Refus du proxy de la machine qui collecte : le site n'y est pour rien.
                 raise CollecteErreur(f"{url} : {ECHEC_LOCAL}") from erreur
             except (requests.ConnectionError, requests.Timeout) as erreur:
-                if essai + 1 < ESSAIS_RESEAU:
+                coupures += 1
+                if coupures < ESSAIS_RESEAU:
                     continue
                 raise CollecteErreur(f"{url} : site injoignable ({type(erreur).__name__})") from erreur
             except (requests.RequestException, ValueError) as erreur:
                 raise CollecteErreur(f"{url} : {type(erreur).__name__}") from erreur
             finally:
                 self._cadence.noter(cle)
-            # Le serveur demande de ralentir : on attend ce qu'il indique, une seule fois.
-            attente = reponse.headers.get("Retry-After", "")
-            if (
-                essai == 0
-                and reponse.status_code in (429, 503)
-                and attente.isdecimal()
-                and int(attente) <= ATTENTE_MAX
-            ):
-                reponse.close()
-                time.sleep(int(attente))
-                continue
-            break
-        return reponse
+            demande = reponse.headers.get("Retry-After", "")
+            if reponse.status_code != 429 and not (reponse.status_code == 503 and demande):
+                return reponse
+            # Le serveur demande de ralentir : le délai du domaine double, puis on attend.
+            self._cadence.doubler(cle, self.delai_pour(url))
+            attente = _attente_demandee(demande)
+            if attente is None:
+                attente = ATTENTES_429[min(relances, len(ATTENTES_429) - 1)]
+            if relances >= len(ATTENTES_429) or attente > RETRY_AFTER_MAX:
+                return reponse  # 429 persistant, ou demande jugée excessive : l'appelant arrête
+            reponse.close()
+            time.sleep(attente)
+            relances += 1
 
     def _get(self, url: str, verifier_robots: bool) -> tuple[int, str, bytes]:
         """GET en suivant les redirections ; robots.txt est revérifié à chaque étape."""
