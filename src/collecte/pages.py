@@ -28,7 +28,7 @@ from .anti_robot import verification_anti_robot
 from .client import DELAI_DEFAUT, REDIRECTIONS_MAX, TYPES_HTML, ClientPoli, CollecteErreur
 from .contenu import Page, analyser, blocs_gabarit, blocs_repetes, compteurs
 from .decouverte import Decouverte, decouvrir, meme_site, normaliser, sections
-from .echantillon import PAR_SECTION, echantillonner, ecrire_effectifs
+from .echantillon import PAR_SECTION, echantillonner, ecrire_effectifs, ordre_de_visite
 from .langues import LANGUE_DEFAUT, filtrer_langue, prefixe_etranger
 
 COLONNES = [
@@ -129,12 +129,14 @@ def collecter(
     nouvelle requête.
     """
     deja_lues = deja_lues or {}
-    lignes: list[dict[str, str | int]] = []
-    pages: list[Page | None] = []
+    # Visite répartie sur les sections, lignes remises dans l'ordre de l'inventaire à la fin.
+    lignes: list[dict[str, str | int]] = [{} for _ in inventaire]
+    pages: list[Page | None] = [None] * len(inventaire)
     refus = 0
     interrompu = ""
     connues = {entree["url"] for entree in inventaire}
-    for rang, entree in enumerate(inventaire, 1):
+    for rang, position in enumerate(ordre_de_visite(inventaire), 1):
+        entree = inventaire[position]
         url, connu = entree["url"], entree["statut_http"]
         page, finale = None, ""
         if interrompu:
@@ -172,13 +174,11 @@ def collecter(
             journal.info("[%d/%d] %s", rang, len(inventaire), url)
             if not page.blocs:
                 journal.warning("%s : aucun texte visible dans le HTML reçu", url)
-        lignes.append(
-            {
-                "url": url, "section": entree["section"], "statut_http": statut,
-                "erreur": erreur, "url_finale": finale if page else "",
-            }
-        )
-        pages.append(page)
+        lignes[position] = {
+            "url": url, "section": entree["section"], "statut_http": statut,
+            "erreur": erreur, "url_finale": finale if page else "",
+        }
+        pages[position] = page
 
     repetes = blocs_repetes((str(l["section"]), p) for l, p in zip(lignes, pages) if p)
     gabarit = blocs_gabarit(p for p in pages if p)

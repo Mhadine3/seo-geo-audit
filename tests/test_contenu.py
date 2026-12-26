@@ -336,7 +336,12 @@ class TestCollectePages(unittest.TestCase):
         self.statuts.update(dict.fromkeys(chemins, 403))
         lignes = self.lancer(*((c, "") for c in chemins))
         self.assertEqual(len(lignes), 8)
-        self.assertEqual(self.requetes, ["/robots.txt", *chemins[:5]])
+        # Cinq refus de suite, puis arrêt : 5 pages demandées, dans l'ordre de visite réparti
+        # (et non plus les 5 premières de l'inventaire), les 3 autres jamais demandées.
+        self.assertEqual(self.requetes[0], "/robots.txt")
+        self.assertEqual(len(self.requetes), 1 + 5)
+        self.assertTrue(set(self.requetes[1:]) <= set(chemins))
+        self.assertEqual(self.requetes[1:], ["/r0", "/r4", "/r2", "/r6", "/r1"])
 
 
 if __name__ == "__main__":

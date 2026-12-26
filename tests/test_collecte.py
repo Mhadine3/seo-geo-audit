@@ -19,7 +19,8 @@ from src.collecte.__main__ import main
 from src.collecte.anti_robot import verification_anti_robot
 from src.collecte.client import Cadence, ClientPoli
 from src.collecte import echantillon
-from src.collecte.echantillon import echantillonner, rangs
+from src.collecte import pages as pages_collecte
+from src.collecte.echantillon import echantillonner, ordre_de_visite, rangs
 from src.collecte.langues import filtrer_langue
 from src.collecte.pages import delai_valide
 from src.collecte.pages import main as main_pages
@@ -125,6 +126,33 @@ class TestEchantillon(unittest.TestCase):
         gardees, effectifs = echantillonner(inventaire, 2, toujours={"https://x.fr/3"}, seuil_entier=0)
         self.assertEqual([e["url"] for e in gardees], ["https://x.fr/0", "https://x.fr/3", "https://x.fr/5"])
         self.assertEqual(effectifs, {"/": (10, 3)})
+
+
+class TestOrdreDeVisite(unittest.TestCase):
+    def inventaire(self):
+        return ([{"url": f"/p/{i}", "section": "/p/"} for i in range(331)]
+                + [{"url": f"/c/{i}", "section": "/c/"} for i in range(239)]
+                + [{"url": f"/a/{i}", "section": "/a/"} for i in range(44)])
+
+    def test_permutation_complete_et_reproductible(self):  # test 8
+        entrees = self.inventaire()
+        ordre = ordre_de_visite(entrees)
+        self.assertEqual(sorted(ordre), list(range(len(entrees))))  # chaque page une fois
+        self.assertEqual(ordre, ordre_de_visite(self.inventaire()))
+        self.assertEqual(ordre_de_visite([]), [])
+
+    def test_coupure_a_208_repartie_sur_les_sections(self):  # test 8
+        entrees = self.inventaire()
+        vues = [entrees[p]["section"] for p in ordre_de_visite(entrees)[:208]]
+        self.assertEqual({s: vues.count(s) for s in ("/p/", "/c/", "/a/")}, {"/p/": 112, "/c/": 80, "/a/": 16})
+        # Aujourd'hui, sans cet ordre : 208 produits et aucune autre page.
+        premieres = [e["section"] for e in entrees[:208]]
+        self.assertEqual((premieres.count("/p/"), premieres.count("/c/")), (208, 0))
+        # Les pages vues d'une section s'étalent du début à la fin, pas les premières seulement.
+        produits = sorted(entrees[p]["url"] for p in ordre_de_visite(entrees)[:208] if entrees[p]["section"] == "/p/")
+        rangs_vus = sorted(int(u.rsplit("/", 1)[1]) for u in produits)
+        self.assertEqual(rangs_vus[0], 0)
+        self.assertGreater(rangs_vus[-1], 300)
 
 
 class TestLangue(unittest.TestCase):
@@ -420,6 +448,20 @@ class TestSiteLocal(unittest.TestCase):
                                  ["/", "/blog/a"])
             with (Path(dossier) / "sections_local.csv").open(encoding="utf-8") as fichier:
                 self.assertEqual(list(csv.reader(fichier))[1:], [["/", "3", "1"], ["/blog/", "2", "1"]])
+
+    def test_contenu_identique_quel_que_soit_l_ordre_de_visite(self):  # test 9
+        _, _, normal = self.lancer()
+        with mock.patch.object(pages_collecte, "ordre_de_visite",
+                               side_effect=lambda e: list(reversed(range(len(e))))):
+            _, _, inverse = self.lancer()
+        self.assertEqual(normal[0], inverse[0])
+        colonne = normal[0].index("collecte_le") if "collecte_le" in normal[0] else None
+
+        def sans_date(lignes):
+            return [[c for i, c in enumerate(l) if i != colonne] for l in lignes]
+
+        self.assertEqual(sans_date(normal), sans_date(inverse))  # sans coupure : même CSV, même ordre
+        self.assertEqual([l[0] for l in normal[1:]], [l[0] for l in inverse[1:]])
 
     def test_langue_de_bout_en_bout(self):
         s1 = self.pages["/s1.xml"][1].replace(

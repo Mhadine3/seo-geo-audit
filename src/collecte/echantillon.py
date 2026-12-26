@@ -6,6 +6,10 @@ l'inventaire (ordre déclaré par les sitemaps). Une section de N URLs, N > n, d
 ⌊i·N/n⌋ pour i = 0…n−1 : une URL sur k = N/n environ, réparties sur toute la section, jamais
 les n premières. Une section de n URLs ou moins est gardée entière. Sans hasard : le même
 inventaire donne toujours le même échantillon.
+
+`ordre_de_visite` règle l'ordre dans lequel l'échantillon est parcouru : si la collecte d'un
+site est coupée en route, les pages déjà vues sont réparties sur toutes les sections au lieu
+d'être les premières du sitemap.
 """
 
 from __future__ import annotations
@@ -53,6 +57,32 @@ def echantillonner(
         for section, positions in par_section_urls.items()
     }
     return [e for p, e in enumerate(entrees) if p in gardees], effectifs
+
+
+def _inverse_binaire(rang: int, bits: int = 32) -> float:
+    """Suite de van der Corput : 0 ; 0,5 ; 0,25 ; 0,75 ; 0,125…"""
+    valeur = 0
+    for i in range(bits):
+        if rang >> i & 1:
+            valeur |= 1 << (bits - 1 - i)
+    return valeur / (1 << bits)
+
+
+def ordre_de_visite(entrees: list[dict]) -> list[int]:
+    """Positions des `entrees` dans l'ordre de visite (une permutation complète).
+
+    La clé d'une URL est l'inverse binaire de son rang dans sa section ; tri par clé, puis par
+    position dans l'inventaire. À tout moment chaque section est avancée d'à peu près la même
+    part, et les pages vues sont réparties sur toute la section. Sans hasard.
+    """
+    rang_dans_section: dict[str, int] = {}
+    cles = []
+    for position, entree in enumerate(entrees):
+        section = str(entree["section"])
+        rang = rang_dans_section.get(section, 0)
+        rang_dans_section[section] = rang + 1
+        cles.append((_inverse_binaire(rang), position))
+    return [position for _, position in sorted(cles)]
 
 
 def ecrire_effectifs(effectifs: dict[str, tuple[int, int]], chemin: Path) -> None:
