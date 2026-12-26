@@ -126,7 +126,7 @@ class TestConcurrents(unittest.TestCase):
         self.assertEqual(
             {p.name for p in (self.dossier / "c" / nom).iterdir()},
             {f"inventaire_{nom}.csv", f"contenu_{nom}.csv", f"mots_cles_{nom}.csv", f"mots_cles_{nom}.md",
-             f"sections_{nom}.csv"},
+             f"sections_{nom}.csv", f"langues_{nom}.csv"},
         )
         with (self.dossier / "c" / nom / f"inventaire_{nom}.csv").open(encoding="utf-8") as f:
             inventaire = list(csv.reader(f))

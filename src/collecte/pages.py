@@ -29,6 +29,7 @@ from .client import DELAI_DEFAUT, REDIRECTIONS_MAX, TYPES_HTML, ClientPoli, Coll
 from .contenu import Page, analyser, blocs_gabarit, blocs_repetes, compteurs
 from .decouverte import Decouverte, decouvrir, meme_site, normaliser, sections
 from .echantillon import PAR_SECTION, echantillonner, ecrire_effectifs
+from .langues import LANGUE_DEFAUT, filtrer_langue, prefixe_etranger
 
 COLONNES = [
     "url", "section", "statut_http", "erreur", "url_finale", "titre", "meta_description",
@@ -63,6 +64,8 @@ def delai_valide(texte: str) -> float:
 
 AIDE_DELAI = ("secondes entre deux requêtes vers un même domaine (défaut et minimum : "
               "%(default)s ; un Crawl-delay plus long dans robots.txt s'applique)")
+AIDE_LANGUE = ("langue gardée d'après le premier dossier de l'URL : les autres langues et les "
+               "versions par pays sont exclues ; « toutes » désactive le filtre (défaut : %(default)s)")
 AIDE_PAR_SECTION = ("URLs gardées au plus par section, réparties sur toute la section ; "
                     "petites sections entières (défaut : %(default)s)")
 REFUS_MAX = 5  # refus ou pannes consécutifs avant de laisser le site tranquille
@@ -182,23 +185,46 @@ def collecter(
 
 def passage_unique(
     url: str, client: ClientPoli, par_section: int = PAR_SECTION,
-    max_sitemaps: int | None = None,
+    max_sitemaps: int | None = None, langue: str = LANGUE_DEFAUT,
 ) -> tuple[Decouverte, list[dict[str, str | int]], int, dict[str, tuple[int, int]]]:
-    """Découverte, échantillon stratifié, puis contenu, chaque page visitée une seule fois.
+    """Découverte, filtre de langue, échantillon stratifié, puis contenu, une visite par page.
+
+    Le filtre de langue passe avant le seuil des 1 000 URL : un site qui en compte 1 402 dont
+    480 à garder est collecté en entier.
 
     Renvoie (découverte, lignes du CSV de contenu, nombre de blocs répétés retirés, effectifs
     par section : total et échantillonné). Les lignes portent le statut HTTP constaté :
     l'inventaire s'en déduit, sans requête de vérification à part.
     """
     decouverte = decouvrir(url, client, max_sitemaps)
-    par_url = sections(decouverte.urls)
-    inventaire = [{"url": u, "section": par_url[u], "statut_http": ""} for u in decouverte.urls]
+    decouverte.exclues_langue = {
+        u: p for u in decouverte.urls if (p := prefixe_etranger(u, langue))
+    }
+    retenues = decouverte.retenues
+    if decouverte.urls and not retenues:
+        decouverte.avertissements.append(f"aucune page dans la langue {langue}")
+    par_url = sections(retenues)
+    inventaire = [{"url": u, "section": par_url[u], "statut_http": ""} for u in retenues]
     deja_lues = {}
-    if decouverte.depart_html is not None:
+    if decouverte.depart_html is not None and decouverte.depart in par_url:
         deja_lues[decouverte.depart] = (decouverte.depart, decouverte.depart_html)
     inventaire, effectifs = echantillonner(inventaire, par_section, deja_lues)
     lignes, nb_repetes = collecter(inventaire, client, deja_lues) if inventaire else ([], 0)
     return decouverte, lignes, nb_repetes, effectifs
+
+
+def compter_exclues(exclues: dict[str, str]) -> dict[str, int]:
+    """URL -> préfixe devient préfixe -> nombre d'URLs exclues."""
+    return dict(sorted(Counter(exclues.values()).items()))
+
+
+def ecrire_langues(exclues: dict[str, int], chemin: Path) -> None:
+    """`langues_<site>.csv` : une ligne par préfixe exclu (fichier présent même sans exclusion)."""
+    chemin.parent.mkdir(parents=True, exist_ok=True)
+    with chemin.open("w", newline="", encoding="utf-8") as fichier:
+        ecrivain = csv.writer(fichier)
+        ecrivain.writerow(["prefixe", "urls_exclues"])
+        ecrivain.writerows(exclues.items())
 
 
 def ecrire_inventaire(
@@ -250,6 +276,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--par-section", type=_au_moins_un, default=PAR_SECTION, metavar="N", help=AIDE_PAR_SECTION
     )
+    parser.add_argument("--langue", default=LANGUE_DEFAUT, help=AIDE_LANGUE)
     parser.add_argument(
         "--sortie", type=Path, help="CSV de sortie (défaut : data/contenu_<site>.csv)"
     )
@@ -266,6 +293,11 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("inventaire invalide : colonnes url, section, statut_http attendues")
     if not inventaire:
         parser.error("aucune page à traiter")
+    urls_gardees, exclues = filtrer_langue((e["url"] for e in inventaire), args.langue)
+    if not urls_gardees:
+        parser.error(f"aucune page dans la langue {args.langue}")
+    gardees = set(urls_gardees)
+    inventaire = [e for e in inventaire if e["url"] in gardees]
     inventaire, effectifs = echantillonner(inventaire, args.par_section)
     journal.info("Échantillon : %d pages sur %d", len(inventaire), sum(t for t, _ in effectifs.values()))
 
@@ -276,6 +308,7 @@ def main(argv: list[str] | None = None) -> int:
     ecrire_contenu(lignes, sortie)
     effectifs_csv = sortie.with_name(f"sections_{sortie.stem.removeprefix('contenu_')}.csv")
     ecrire_effectifs(effectifs, effectifs_csv)
+    ecrire_langues(exclues, sortie.with_name(f"langues_{sortie.stem.removeprefix('contenu_')}.csv"))
     analysees = resumer(lignes, nb_repetes)
     print(f"Contenu écrit : {sortie}")
     print(f"Effectifs par section : {effectifs_csv}")

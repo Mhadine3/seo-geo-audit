@@ -30,9 +30,10 @@ from statistics import median
 from ..collecte.anti_robot import LIBELLE as ANTI_ROBOT
 from ..collecte.client import DELAI_DEFAUT, ECHEC_LOCAL, Cadence, ClientPoli
 from ..collecte.echantillon import PAR_SECTION, ecrire_effectifs
+from ..collecte.langues import LANGUE_DEFAUT
 from ..collecte.pages import (
-    AIDE_DELAI, AIDE_PAR_SECTION, _au_moins_un, _positif, delai_valide, ecrire_contenu,
-    ecrire_inventaire, passage_unique,
+    AIDE_DELAI, AIDE_LANGUE, AIDE_PAR_SECTION, _au_moins_un, _positif, compter_exclues,
+    delai_valide, ecrire_contenu, ecrire_inventaire, ecrire_langues, passage_unique,
 )
 from ..extraction import __main__ as etape_3
 from ..modeles import __main__ as etape_4
@@ -41,7 +42,8 @@ from .plateformes import charger, famille
 CERCLES = ("niche", "généraliste")
 COLONNES = [
     "cercle", "site", "position", "source", "statut",
-    "pages_listees", "pages_retenues", "pages_analysees", "mots_median", "remarque",
+    "pages_listees", "pages_exclues_langue", "pages_retenues", "pages_analysees", "mots_median",
+    "remarque",
 ]
 # Le texte d'une longue page dépasse la limite par défaut du module csv (131 072 caractères).
 csv.field_size_limit(2**31 - 1)  # maximum accepté sous Windows
@@ -116,23 +118,30 @@ def analyser_site(
     Découverte et contenu en un seul passage : chaque page n'est visitée qu'une fois.
     """
     decouverte, lignes, _, effectifs = passage_unique(
-        url, ClientPoli(options.delai, cadence), options.par_section, options.max_sitemaps
+        url, ClientPoli(options.delai, cadence), options.par_section, options.max_sitemaps,
+        options.langue,
     )
     if not decouverte.urls:
         remarque = " ; ".join(decouverte.avertissements)
         return {"statut": statut_echec(remarque), "remarque": remarque}
+    exclues = compter_exclues(decouverte.exclues_langue)
+    if not decouverte.retenues:
+        remarque = " ; ".join(decouverte.avertissements)
+        return {"pages_listees": len(decouverte.urls), "pages_exclues_langue": sum(exclues.values()),
+                "statut": "non collecté", "remarque": remarque}
     dossier.mkdir(parents=True, exist_ok=True)
     contenu = dossier / f"contenu_{nom}.csv"
     ecrire_inventaire(decouverte, lignes, dossier / f"inventaire_{nom}.csv")
     ecrire_effectifs(effectifs, dossier / f"sections_{nom}.csv")
+    ecrire_langues(exclues, dossier / f"langues_{nom}.csv")
     ecrire_contenu(lignes, contenu)
     lignes = _lire(contenu)
     analysees = sum(ligne["mots"] != "" for ligne in lignes)
     remarques = list(decouverte.avertissements)
     motifs = Counter(l["erreur"].split(" : ")[0] for l in lignes if l["erreur"])
     remarques += [f"{motif} : {n} page(s)" for motif, n in motifs.most_common()]
-    bilan = {"pages_listees": len(decouverte.urls), "pages_retenues": len(lignes),
-             "pages_analysees": analysees}
+    bilan = {"pages_listees": len(decouverte.urls), "pages_exclues_langue": sum(exclues.values()),
+             "pages_retenues": len(lignes), "pages_analysees": analysees}
     bloque = any(l["erreur"].startswith(ANTI_ROBOT) for l in lignes)
     if bloque or not analysees:
         # Données partielles d'un site qui bloque : ni mots-clés ni types de page.
@@ -158,6 +167,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--delai", type=delai_valide, default=DELAI_DEFAUT, help=AIDE_DELAI)
     parser.add_argument("--par-section", type=_au_moins_un, default=PAR_SECTION, metavar="N",
                         help=AIDE_PAR_SECTION)
+    parser.add_argument("--langue", default=LANGUE_DEFAUT, help=AIDE_LANGUE)
     parser.add_argument("--max-sitemaps", type=_positif(int), default=None,
                         help="sitemaps lus au plus par site (défaut : tous ; une limite fausse "
                              "les effectifs par section)")
@@ -218,7 +228,8 @@ def main(argv: list[str] | None = None) -> int:
             ligne = {
                 "cercle": fiche["cercle"], "site": site,
                 "position": fiche["position"], "source": fiche["source"],
-                "pages_listees": 0, "pages_retenues": 0, "pages_analysees": 0, **bilan,
+                "pages_listees": 0, "pages_exclues_langue": 0, "pages_retenues": 0,
+                "pages_analysees": 0, **bilan,
                 "mots_median": mots_median(racine / nom / f"contenu_{nom}.csv"),
             }
             ecrivain.writerow(ligne)

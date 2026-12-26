@@ -18,6 +18,7 @@ from src.collecte.anti_robot import verification_anti_robot
 from src.collecte.client import Cadence, ClientPoli
 from src.collecte import echantillon
 from src.collecte.echantillon import echantillonner, rangs
+from src.collecte.langues import filtrer_langue
 from src.collecte.pages import delai_valide
 from src.collecte.pages import main as main_pages
 from src.collecte.decouverte import sections
@@ -122,6 +123,39 @@ class TestEchantillon(unittest.TestCase):
         gardees, effectifs = echantillonner(inventaire, 2, toujours={"https://x.fr/3"}, seuil_entier=0)
         self.assertEqual([e["url"] for e in gardees], ["https://x.fr/0", "https://x.fr/3", "https://x.fr/5"])
         self.assertEqual(effectifs, {"/": (10, 3)})
+
+
+class TestLangue(unittest.TestCase):
+    def test_gardees_et_exclues(self):  # test 1
+        base = "https://x.fr"
+        gardees = ["/", "/produits/a", "/fr/", "/fr/cat/a", "/fr-fr/a", "/FR/b", "/fr_fr/c"]
+        exclues = {"/nl/a": "/nl/", "/nl/b": "/nl/", "/be/a": "/be/", "/en/a": "/en/",
+                   "/fr-be/a": "/fr-be/", "/fr-BE/b": "/fr-be/", "/de_ch/a": "/de_ch/"}
+        urls = [base + c for c in (*gardees, *exclues)]
+        resultat, comptes = filtrer_langue(urls, "fr")
+        self.assertEqual(resultat, [base + c for c in gardees])
+        self.assertEqual(comptes, {"/be/": 1, "/de_ch/": 1, "/en/": 1, "/fr-be/": 2, "/nl/": 2})
+        self.assertEqual(filtrer_langue(urls, "toutes"), (urls, {}))  # filtre désactivé
+        self.assertEqual(filtrer_langue([base + "/nl/a", base + "/fr/a"], "nl")[0], [base + "/nl/a"])
+
+    def test_deux_lettres_hors_liste_gardees(self):  # test 2
+        urls = ["https://x.fr/bb/a", "https://x.fr/zz-yy/a", "https://x.fr/fr-bb/a", "https://x.fr/nl-bb/a"]
+        self.assertEqual(filtrer_langue(urls, "fr"), (urls, {}))  # aucun de ces dossiers n'est une langue
+
+    def test_filtre_avant_le_seuil_des_1000_urls(self):  # test 3
+        francais = [{"url": f"https://x.fr/fr/p/{i}", "section": "/fr/p/"} for i in range(480)]
+        etranger = ([{"url": f"https://x.fr/nl/p/{i}", "section": "/nl/p/"} for i in range(461)]
+                    + [{"url": f"https://x.fr/be/p/{i}", "section": "/be/p/"} for i in range(461)])
+        inventaire = francais + etranger  # 1 402 URL
+        self.assertEqual(len(inventaire), 1402)
+        gardees, exclues = filtrer_langue((e["url"] for e in inventaire), "fr")
+        self.assertEqual((len(gardees), sum(exclues.values())), (480, 922))
+        retenues = [e for e in inventaire if e["url"] in set(gardees)]
+        pages, effectifs = echantillonner(retenues, 200)
+        self.assertEqual(len(pages), 480)  # 480 ≤ 1 000 : site entier, aucune réduction
+        self.assertEqual(effectifs, {"/fr/p/": (480, 480)})
+        _, sans_filtre = echantillonner(inventaire, 200)  # sans le filtre : 1 402 > 1 000, échantillonné
+        self.assertEqual(sans_filtre["/fr/p/"], (480, 200))
 
 
 class TestAntiRobot(unittest.TestCase):
@@ -237,6 +271,7 @@ class TestSiteLocal(unittest.TestCase):
                 with chemin.open(encoding="utf-8", newline="") as fichier:
                     lus[chemin.name.split("_")[0]] = list(csv.reader(fichier))
             self.effectifs = lus.get("sections")
+            self.langues = lus.get("langues")
             return code, lus["inventaire"], lus["contenu"]
 
     def test_passage_unique_part_du_sitemap(self):
@@ -306,6 +341,19 @@ class TestSiteLocal(unittest.TestCase):
                                  ["/", "/blog/a"])
             with (Path(dossier) / "sections_local.csv").open(encoding="utf-8") as fichier:
                 self.assertEqual(list(csv.reader(fichier))[1:], [["/", "3", "1"], ["/blog/", "2", "1"]])
+
+    def test_langue_de_bout_en_bout(self):
+        s1 = self.pages["/s1.xml"][1].replace(
+            b"</urlset>", f"<url><loc>{self.base}/nl/a</loc></url><url><loc>{self.base}/en/b</loc></url></urlset>".encode())
+        self.pages["/s1.xml"] = (200, s1)
+        self.pages["/nl/a"] = self.pages["/en/b"] = (200, b"x")
+        _, inventaire, contenu = self.lancer()
+        self.assertEqual(len(inventaire) - 1, 7)  # l'inventaire garde toutes les URLs découvertes
+        self.assertEqual(len(contenu) - 1, 5)  # seules les pages françaises sont visitées
+        self.assertNotIn("/nl/a", [c for _, c, _ in self.requetes])
+        self.assertNotIn("/en/b", [c for _, c, _ in self.requetes])
+        self.assertEqual(self.langues, [["prefixe", "urls_exclues"], ["/en/", "1"], ["/nl/", "1"]])
+        self.assertEqual(self.effectifs[1:], [["/", "3", "3"], ["/blog/", "2", "2"]])
 
     def test_sous_le_seuil_site_entier_malgre_par_section(self):
         _, inventaire, contenu = self.lancer("--par-section", "1")  # 5 URLs, seuil 1 000

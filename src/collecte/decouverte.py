@@ -42,6 +42,13 @@ class Decouverte:
     depart_html: bytes | None = None  # corps de la page de départ, déjà téléchargé
     # URL -> adresse du premier sitemap qui la liste, sinon ORIGINE_DEPART ou ORIGINE_LIENS.
     origines: dict[str, str] = field(default_factory=dict)
+    # URL -> préfixe de langue ou de pays qui la fait exclure (rempli par `passage_unique`).
+    exclues_langue: dict[str, str] = field(default_factory=dict)
+
+    @property
+    def retenues(self) -> list[str]:
+        """Les URLs de la langue demandée, dans l'ordre de la découverte."""
+        return [u for u in self.urls if u not in self.exclues_langue]
 
 
 def normaliser(url: str) -> str | None:
