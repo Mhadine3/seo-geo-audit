@@ -11,6 +11,12 @@ Le pipeline est validé genre de site par genre de site : voir [matrice-couvertu
 ## Méthode et limites
 
 - Pages publiques uniquement, `robots.txt` respecté, cadence de collecte limitée.
+- Options de collecte (`python -m src.collecte`, `python -m src.collecte.pages`, `python -m src.concurrents`) :
+  - `--langue` (défaut `fr`, `toutes` désactive le filtre) : seul le premier dossier de l'URL est lu ; sont gardées les URLs sans préfixe de langue, `/fr/` et `/fr-fr/` ; `/nl/`, `/en/`, `/be/` et `/fr-be/` (doublons par pays) sont exclues et comptées dans `langues_<site>.csv`. Le filtre passe avant le seuil des 1 000 URLs.
+  - 429 : attente du `Retry-After` (secondes ou date HTTP), sinon 30, 60 puis 120 s ; trois relances au plus ; le délai du domaine double jusqu'à 8 s pour le reste de l'exécution, sans jamais passer sous son Crawl-delay ; un 429 qui persiste arrête le site (`non visitée (arrêt : 429 persistant)`). Valeurs de conception, non mesurées.
+  - Ordre de visite réparti sur les sections : un site coupé en route donne des pages de toutes ses sections, pas seulement les premières du sitemap.
+  - HTML conservé page par page (`html/` du dossier du site, ou `data/html_<site>/` pour `src.collecte`) avec l'index `html_<site>.csv` de tout l'échantillon (statut, erreur, fichier, date) ; `python -m src.collecte.rejouer --dossier <dossier du site>` refait `contenu_<site>.csv` sans aucune requête. `contenu_<site>.csv` porte la colonne `collecte_le`.
+  - `src.concurrents --avec-client` : le client est collecté comme les concurrents, dans la même exécution. `--plan` : chiffre la collecte (robots.txt, page de départ, sitemaps) sans la faire et écrit `plan.csv`. Statut `partiel` : pages non visitées, ou sitemap déclaré non lu.
 - Site de 1 000 URLs ou moins : collecté en entier. Au-delà, échantillon stratifié par section d'URL, le même pour le client et les concurrents ([`src/collecte/echantillon.py`](src/collecte/echantillon.py)) : au plus 200 URLs par section (`--par-section`), rangs ⌊i·N/200⌋ répartis sur toute la section, petites sections entières, sans hasard. Effectifs total et échantillonné par section écrits dans `sections_<site>.csv`. Concurrents collectés en parallèle, au moins 1 s (ou le Crawl-delay) entre deux requêtes vers un même domaine. Une page de vérification anti-robot, même en HTTP 200, arrête la collecte du site, marqué « bloqué par le site ».
 - Concurrents : première page Google et Bing obtenue par l'API Apify (acteurs `apify/google-search-scraper` et `tri_angle/bing-search-scraper`, clé dans la variable `APIFY_TOKEN`, définie dans l'environnement ou dans un fichier `.env` ignoré par Git, jamais écrite dans le code) ; sans clé, ou avec `fusionner --captures`, lecture de pages enregistrées à la main. Brave par son API officielle si `BRAVE_API_KEY` est définie. Seuls l'adresse et le rang des résultats naturels sont utilisés.
 - Signaux publiquement observables uniquement : le rapport ne contient aucune estimation de trafic ou de ventes des concurrents.
@@ -26,7 +32,7 @@ Un modèle par langue : les règles sont communes, et quand aucune ne décide, u
 
 - **Accuracy hors accueil : 392/480 (81,7 %)**, routeur actif (aucune page du test WCXB n'est envoyée au modèle français). L'accueil est exclu de ce chiffre : il n'est pas annoté dans WCXB, la référence et la règle y sont toutes deux l'URL racine, donc justes par construction.
 - Le corpus WCXB est quasi uniquement en anglais.
-- Modèle français : entraîné sur `data/corpus_fr.csv` (deux sites, étiquettes issues de la structure d'URL des sites et de pages nommées). Test réservé de 16 pages : **13/16**, éditorial 9/12, autre 4/4. Ces 16 pages viennent d'un site présent dans l'entraînement : le score est probablement optimiste.
+- Modèle français : entraîné sur `data/corpus_fr.csv` (trois sites : argasol.fr, savon-artisanal.fr et www.seo.fr ; étiquettes issues de la structure d'URL des sites et de pages nommées). Test réservé de 16 pages : **13/16**, éditorial 9/12, autre 4/4. Ces 16 pages viennent d'un site présent dans l'entraînement : le score est probablement optimiste.
 
 Le rapport complet (matrice de confusion, résultats par type) est écrit dans `data/evaluation_type_page.md` (anglais) et `data/evaluation_type_page_fr.md` (français) à chaque entraînement.
 

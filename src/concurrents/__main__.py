@@ -4,7 +4,8 @@ Le fichier de résultats vient de `python -m src.recherche` : une ligne par site
 Google, puis Bing, puis Brave. La colonne `cercle` y est remplie à la main.
 
 Cercles : « niche » (même offre que le client) puis « généraliste » (grande entreprise de
-référence). Seuls ces deux cercles sont collectés. Les plateformes de contenu (vidéo, forums,
+référence). Seuls ces deux cercles sont collectés, plus le client avec `--avec-client` (même
+code, même exécution, son cercle reste « site client »). Les plateformes de contenu (vidéo, forums,
 encyclopédies, réseaux sociaux : voir plateformes.csv) sont écartées quel que soit le cercle
 saisi. Elles restent dans bilan.csv, comme les sites hors cercle et le client lui-même.
 
@@ -13,7 +14,12 @@ et le même échantillonnage stratifié par section. Les sites sont collectés e
 par site, `--paralleles` au plus à la fois) ; une cadence commune garde au moins le délai, ou le
 Crawl-delay s'il est plus long, entre deux requêtes vers un même domaine. Un site qui bloque
 (HTTP 401/403/429/451, ou page de vérification anti-robot même en HTTP 200) est noté dans
-bilan.csv et la collecte continue avec les autres.
+bilan.csv et la collecte continue avec les autres. Un site dont des pages sont restées non
+visitées (arrêt sur 429 persistant, refus répétés), ou dont un sitemap déclaré n'a pas pu être
+lu, est « partiel » : mots-clés et types de page sont calculés quand même.
+
+`--plan` chiffre la collecte sans la faire : pour chaque site, robots.txt, page de départ et
+sitemaps, puis filtre de langue et échantillon ; écrit `plan.csv` (aucun contenu, aucun bilan).
 """
 
 from __future__ import annotations
@@ -29,9 +35,10 @@ from statistics import median
 
 from ..collecte.anti_robot import LIBELLE as ANTI_ROBOT
 from ..collecte.client import DELAI_DEFAUT, ECHEC_LOCAL, Cadence, ClientPoli
-from ..collecte.echantillon import PAR_SECTION, ecrire_effectifs
+from ..collecte.echantillon import PAR_SECTION, echantillonner, ecrire_effectifs
 from ..collecte.archive import Archive
-from ..collecte.langues import LANGUE_DEFAUT
+from ..collecte.decouverte import decouvrir, sections
+from ..collecte.langues import LANGUE_DEFAUT, prefixe_etranger
 from ..collecte.pages import (
     AIDE_DELAI, AIDE_LANGUE, AIDE_PAR_SECTION, _au_moins_un, _positif, compter_exclues,
     delai_valide, ecrire_contenu, ecrire_inventaire, ecrire_langues, passage_unique,
@@ -41,6 +48,7 @@ from ..modeles import __main__ as etape_4
 from .plateformes import charger, famille
 
 CERCLES = ("niche", "généraliste")
+CLIENT = "site client"
 COLONNES = [
     "cercle", "site", "position", "source", "statut",
     "pages_listees", "pages_exclues_langue", "pages_retenues", "pages_analysees", "mots_median",
@@ -68,9 +76,10 @@ def statut_echec(remarque: str) -> str:
     return "non collecté"
 
 
-def lire_resultats(chemin: Path) -> list[dict]:
-    """Sites à collecter d'abord (niche, puis généraliste, dans l'ordre de la liste fusionnée),
-    écartés ensuite. `ecart` vaut "" pour un site à collecter, sinon le statut du bilan.
+def lire_resultats(chemin: Path, avec_client: bool = False) -> list[dict]:
+    """Sites à collecter d'abord (le client si `avec_client`, puis niche, puis généraliste, dans
+    l'ordre de la liste fusionnée), écartés ensuite. `ecart` vaut "" pour un site à collecter,
+    sinon le statut du bilan.
     """
     with chemin.open(encoding="utf-8-sig", newline="") as fichier:
         lignes = list(csv.DictReader(fichier))
@@ -86,6 +95,8 @@ def lire_resultats(chemin: Path) -> list[dict]:
         ecart = ""
         if nom_famille:
             ecart = "écarté : plateforme"
+        elif cercle == CLIENT and avec_client:
+            pass  # collecté comme les autres, cercle inchangé
         elif cercle not in CERCLES:
             ecart = f"écarté : {cercle or 'cercle non renseigné'}"
         fiches[site] = {
@@ -94,7 +105,10 @@ def lire_resultats(chemin: Path) -> list[dict]:
         }
     return sorted(
         fiches.values(),
-        key=lambda f: (f["ecart"], CERCLES.index(f["cercle"]) if not f["ecart"] else 0, f["position"]),
+        key=lambda f: (
+            f["ecart"], -1 if f["cercle"] == CLIENT else CERCLES.index(f["cercle"]) if not f["ecart"] else 0,
+            f["position"],
+        ),
     )
 
 
@@ -139,8 +153,12 @@ def analyser_site(
     lignes = _lire(contenu)
     analysees = sum(ligne["mots"] != "" for ligne in lignes)
     remarques = list(decouverte.avertissements)
-    motifs = Counter(l["erreur"].split(" : ")[0] for l in lignes if l["erreur"])
+    motifs = Counter(
+        l["erreur"] if l["erreur"].startswith("non visitée") else l["erreur"].split(" : ")[0]
+        for l in lignes if l["erreur"]
+    )
     remarques += [f"{motif} : {n} page(s)" for motif, n in motifs.most_common()]
+    non_visitees = sum(l["erreur"].startswith("non visitée") for l in lignes)
     bilan = {"pages_listees": len(decouverte.urls), "pages_exclues_langue": sum(exclues.values()),
              "pages_retenues": len(lignes), "pages_analysees": analysees}
     bloque = any(l["erreur"].startswith(ANTI_ROBOT) for l in lignes)
@@ -156,7 +174,79 @@ def analyser_site(
         remarques.append("étape 3 : aucun mot-clé")
     if etape_4.main(["predire", "--contenu", str(contenu)]):
         remarques.append("étape 4 : type de page non ajouté")
+    # Un site coupé en route, ou dont l'inventaire est incomplet, n'est jamais « collecté ».
+    causes = []
+    if non_visitees:
+        causes.append(f"{non_visitees} page(s) non visitée(s)")
+    causes += decouverte.sitemaps_non_lus
+    if causes:
+        return {**bilan, "statut": "partiel", "remarque": " ; ".join([*causes, *remarques])}
     return {**bilan, "statut": "collecté", "remarque": " ; ".join(remarques)}
+
+
+COLONNES_PLAN = ["site", "sitemaps", "urls_listees", "exclues_langue", "pages_prevues",
+                 "duree_min_s", "sitemaps_non_lus"]
+
+
+def planifier_site(url: str, options: argparse.Namespace, cadence: Cadence) -> dict[str, str | int | float]:
+    """Chiffre un site sans le collecter : robots.txt, page de départ, sitemaps, filtre de
+    langue, échantillon, puis arrêt. Aucune page de contenu n'est demandée.
+
+    duree_min_s = (sitemaps + pages_prevues) × délai du domaine : une requête par sitemap et par
+    page, séparées d'au moins le délai (ou le Crawl-delay s'il est plus long). Minimum théorique,
+    réponses supposées instantanées.
+    """
+    client = ClientPoli(options.delai, cadence)
+    decouverte = decouvrir(url, client, options.max_sitemaps)
+    exclues = {u for u in decouverte.urls if prefixe_etranger(u, options.langue)}
+    retenues = [u for u in decouverte.urls if u not in exclues]
+    par_url = sections(decouverte.urls)
+    echantillon, _ = echantillonner(
+        [{"url": u, "section": par_url[u]} for u in retenues], options.par_section,
+        {decouverte.depart} if decouverte.depart_html is not None else (),
+    )
+    delai = client.delai_pour(url)
+    return {
+        "sitemaps": decouverte.sitemaps_demandes, "urls_listees": len(decouverte.urls),
+        "exclues_langue": len(exclues), "pages_prevues": len(echantillon),
+        "duree_min_s": round((decouverte.sitemaps_demandes + len(echantillon)) * delai, 1),
+        "sitemaps_non_lus": len(decouverte.sitemaps_non_lus),
+    }
+
+
+def planifier(sites: list[dict], racine: Path, options: argparse.Namespace) -> int:
+    """`--plan` : écrit plan.csv, affiche le total et le maximum. Aucun contenu, aucun bilan."""
+    cadence = Cadence()
+    a_chiffrer = [f for f in sites if not f["ecart"]]
+    with ThreadPoolExecutor(max_workers=options.paralleles) as executeur:
+        calculs = {f["site"]: executeur.submit(planifier_site, f"{options.schema}://{f['site']}/",
+                                               options, cadence) for f in a_chiffrer}
+        lignes = []
+        for fiche in a_chiffrer:
+            try:
+                ligne = {"site": fiche["site"], **calculs[fiche["site"]].result()}
+            except (Exception, SystemExit) as erreur:
+                print(f"{fiche['site']} : plan impossible ({type(erreur).__name__} : {erreur})",
+                      file=sys.stderr)
+                continue
+            lignes.append(ligne)
+    racine.mkdir(parents=True, exist_ok=True)
+    with (racine / "plan.csv").open("w", newline="", encoding="utf-8") as fichier:
+        ecrivain = csv.DictWriter(fichier, COLONNES_PLAN)
+        ecrivain.writeheader()
+        ecrivain.writerows(lignes)
+    for ligne in lignes:
+        suite = (f" ; {ligne['sitemaps_non_lus']} sitemap(s) non lu(s) : le site serait « partiel »"
+                 if ligne["sitemaps_non_lus"] else "")
+        print(f"{ligne['site']} : {ligne['urls_listees']} URL listées, {ligne['exclues_langue']} "
+              f"exclues par langue, {ligne['pages_prevues']} pages prévues, {ligne['sitemaps']} "
+              f"sitemap(s), durée minimale {ligne['duree_min_s']:g} s{suite}")
+    if lignes:
+        print(f"Total : {sum(l['pages_prevues'] for l in lignes)} pages prévues sur {len(lignes)} "
+              f"site(s) ; durée minimale du lot, sites en parallèle : "
+              f"{max(l['duree_min_s'] for l in lignes):g} s (maximum des sites)")
+    print(f"Plan écrit : {racine / 'plan.csv'}")
+    return 0 if len(lignes) == len(a_chiffrer) else 1
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -176,17 +266,25 @@ def main(argv: list[str] | None = None) -> int:
                         help="sites collectés en même temps (défaut : %(default)s)")
     parser.add_argument("--langues", nargs="+", default=["en", "fr"])
     parser.add_argument("--schema", choices=["https", "http"], default="https")
+    parser.add_argument("--avec-client", action="store_true",
+                        help="collecte aussi le site client, par le même code et dans la même "
+                             "exécution (son cercle reste « site client »)")
+    parser.add_argument("--plan", action="store_true",
+                        help="chiffre la collecte sans la faire (robots.txt, page de départ, "
+                             "sitemaps) et écrit plan.csv")
     parser.add_argument("--sites", nargs="+", metavar="SITE",
                         help="ne recollecte que ces sites ; les autres lignes du bilan sont gardées")
     options = parser.parse_args(argv)
-    if not etape_4.MODELE.exists():
+    if not options.plan and not etape_4.MODELE.exists():
         parser.error("modèle absent : lancer d'abord `python -m src.modeles entrainer`")
     try:
-        sites = lire_resultats(options.resultats)
+        sites = lire_resultats(options.resultats, options.avec_client)
     except (OSError, KeyError, ValueError) as erreur:
         parser.error(f"résultats illisibles : {erreur}")
     client = options.resultats.stem.removeprefix("resultats_")
     racine = options.dossier or Path("data/concurrents") / client
+    if options.plan:
+        return planifier(sites, racine, options)
     racine.mkdir(parents=True, exist_ok=True)
 
     ancien: dict[str, dict[str, str]] = {}

@@ -37,6 +37,11 @@ class Decouverte:
     urls: list[str] = field(default_factory=list)
     interdites: int = 0  # URLs trouvées mais exclues par robots.txt
     sitemaps_lus: int = 0
+    sitemaps_demandes: int = 0  # sitemaps demandés au serveur, lus ou non (une requête chacun)
+    # Sitemaps déclarés (robots.txt, ou listés par un index) qui n'ont pas pu être lus, et
+    # lecture coupée par `max_sitemaps` : l'inventaire est alors incomplet. Un 404 sur une
+    # adresse usuelle non déclarée n'en fait pas partie.
+    sitemaps_non_lus: list[str] = field(default_factory=list)
     avertissements: list[str] = field(default_factory=list)
     source: str = ""  # « sitemap » ou « liens de la page de départ »
     depart: str = ""  # URL de départ après redirection
@@ -139,31 +144,37 @@ def decouvrir(
     a_lire = [urljoin(depart, s) for s in declares] or [urljoin(depart, SITEMAPS_USUELS[0])]
     # Rien de déclaré : les autres adresses usuelles ne sont essayées qu'après un 404.
     secours = [] if declares else [urljoin(depart, s) for s in SITEMAPS_USUELS[1:]]
+    attendus = {urljoin(depart, s) for s in declares}  # déclarés ou listés par un index
     deja_lus: set[str] = set()
     while a_lire:
         adresse = a_lire.pop(0)
         if adresse in deja_lus:
             continue
         if max_sitemaps is not None and len(deja_lus) >= max_sitemaps:
-            resultat.avertissements.append(
-                f"lecture arrêtée après {max_sitemaps} sitemaps : liste d'URLs partielle"
-            )
+            message = f"lecture arrêtée après {max_sitemaps} sitemaps : liste d'URLs partielle"
+            resultat.avertissements.append(message)
+            resultat.sitemaps_non_lus.append(message)
             break
         deja_lus.add(adresse)
+        resultat.sitemaps_demandes += 1
         try:
             pages, enfants = lire_sitemap(client.telecharger(adresse)[1])
         except CollecteErreur as erreur:
             resultat.avertissements.append(f"sitemap non lu — {erreur}")
+            if not (str(erreur).endswith("HTTP 404") and adresse not in attendus):
+                resultat.sitemaps_non_lus.append(f"sitemap non lu — {erreur}")
             if secours and str(erreur).endswith("HTTP 404"):
                 a_lire.append(secours.pop(0))
             continue
         except (ElementTree.ParseError, OSError, EOFError, zlib.error, ValueError):
             resultat.avertissements.append(f"sitemap illisible — {adresse}")
+            resultat.sitemaps_non_lus.append(f"sitemap illisible — {adresse}")
             continue
         resultat.sitemaps_lus += 1
         du_sitemap += pages
         for page in pages:
             origine_de.setdefault(normaliser(page) or page, adresse)
+        attendus.update(enfants)
         a_lire += enfants
 
     # Un sitemap qui liste des pages du site suffit : les liens ne sont suivis qu'à défaut.

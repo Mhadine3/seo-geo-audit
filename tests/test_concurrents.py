@@ -29,8 +29,12 @@ from src.modeles.classifieur import _pipeline, textes
 DEFI = b"<html><head><title>Just a moment...</title></head><body></body></html>"
 
 
-def servir(test, bloque, journal=None, hote="127.0.0.1"):
-    """`bloque` : False, True (HTTP 403) ou "anti-robot" (page de vérification en HTTP 200)."""
+def servir(test, bloque, journal=None, hote="127.0.0.1", routes=None, demandes=None):
+    """`bloque` : False, True (HTTP 403) ou "anti-robot" (page de vérification en HTTP 200).
+
+    `routes` : chemin -> (statut, corps) qui l'emporte sur la réponse par défaut ; `demandes`
+    reçoit le chemin de chaque requête.
+    """
     class Site(BaseHTTPRequestHandler):
         def do_CONNECT(self):
             self.send_error(403)
@@ -38,6 +42,16 @@ def servir(test, bloque, journal=None, hote="127.0.0.1"):
         def do_GET(self):
             if journal is not None:
                 journal.append(time.monotonic())
+            if demandes is not None:
+                demandes.append(self.path)
+            if routes is not None and self.path in routes:
+                statut, corps = routes[self.path]
+                self.send_response(statut)
+                self.send_header("Content-Type", "text/html")
+                self.end_headers()
+                if statut == 200:
+                    self.wfile.write(corps)
+                return
             existe = self.path in ("/", "/a", "/b", "/c")
             statut = 403 if bloque is True else 200 if existe else 404
             liens = "".join(f'<a href="/{c}">{c}</a>' for c in "abc")
@@ -190,6 +204,93 @@ class TestConcurrents(unittest.TestCase):
         self.assertLess(min(b - a for a, b in zip(tous, tous[1:])), 0.19)  # domaines différents : pas d'attente mutuelle
         with (self.dossier / "c" / "bilan.csv").open(encoding="utf-8") as f:
             self.assertEqual([l["statut"] for l in csv.DictReader(f)], ["collecté", "collecté"])
+
+    def lancer_bilan(self, *lignes, options=()):
+        fichier = self.resultats(*lignes)
+        with (self.modele(), mock.patch("src.collecte.client.time.sleep"),
+              contextlib.redirect_stdout(io.StringIO())):
+            main(["--resultats", str(fichier), "--dossier", str(self.dossier / "c"),
+                  "--delai", "0", "--schema", "http", *options])
+        with (self.dossier / "c" / "bilan.csv").open(encoding="utf-8") as f:
+            return {l["site"]: l for l in csv.DictReader(f)}
+
+    def test_site_coupe_ou_sitemap_non_lu_partiel_jamais_collecte(self):  # test 11
+        coupe = servir(self, False, routes={"/b": (429, b"")})  # 429 persistant : le site est arrêté
+        routes = {}
+        sitemap_en_panne = servir(self, False, routes=routes)
+        routes["/robots.txt"] = (200, f"User-agent: *\nSitemap: http://{sitemap_en_panne}/sm.xml".encode())
+        routes["/sm.xml"] = (500, b"")  # sitemap déclaré, non lu : l'inventaire est incomplet
+        usuel_absent = servir(self, False)  # /sitemap.xml et adresses usuelles en 404, non déclarées
+        bilan = self.lancer_bilan([1, "google", coupe, "niche"], [2, "bing", sitemap_en_panne, "niche"],
+                                  [3, "brave", usuel_absent, "niche"])
+        self.assertEqual(bilan[coupe]["statut"], "partiel")
+        self.assertEqual(bilan[coupe]["pages_analysees"], "1")  # l'accueil, déjà lu à la découverte
+        self.assertIn("2 page(s) non visitée(s)", bilan[coupe]["remarque"])  # /a et /c ; /b est la page en 429
+        self.assertIn("non visitée (arrêt : 429 persistant)", bilan[coupe]["remarque"])
+        self.assertEqual(bilan[sitemap_en_panne]["statut"], "partiel")  # toutes ses pages sont analysées
+        self.assertEqual(bilan[sitemap_en_panne]["pages_analysees"], "4")
+        self.assertIn("sitemap non lu", bilan[sitemap_en_panne]["remarque"])
+        self.assertIn("HTTP 500", bilan[sitemap_en_panne]["remarque"])
+        self.assertEqual(bilan[usuel_absent]["statut"], "collecté")  # un 404 usuel ne compte pas
+        self.assertEqual(bilan[usuel_absent]["pages_analysees"], "4")
+        # Mots-clés et types sont calculés quand même sur un site partiel.
+        nom = coupe.replace(":", "_")
+        contenu = self.dossier / "c" / nom / f"contenu_{nom}.csv"
+        self.assertTrue((contenu.parent / f"mots_cles_{nom}.csv").exists())
+        self.assertIn("type_de_page", contenu.read_text(encoding="utf-8").splitlines()[0])
+
+    def test_avec_client_meme_code_meme_execution(self):  # test 12
+        client, concurrent = servir(self, False), servir(self, False)
+        lignes = [[1, "google", concurrent, "niche"], [2, "bing", client, "site client"]]
+        sans = self.lancer_bilan(*lignes)
+        self.assertEqual(sans[client]["statut"], "écarté : site client")  # sans l'option : écarté
+        self.assertFalse((self.dossier / "c" / client.replace(":", "_")).exists())
+        avec = self.lancer_bilan(*lignes, options=["--avec-client"])
+        self.assertEqual((avec[client]["statut"], avec[client]["cercle"]), ("collecté", "site client"))
+        self.assertEqual((avec[concurrent]["statut"], avec[concurrent]["cercle"]), ("collecté", "niche"))
+        nom = client.replace(":", "_")
+        dossier = self.dossier / "c" / nom
+        self.assertEqual(avec[client]["pages_analysees"], avec[concurrent]["pages_analysees"])
+        self.assertTrue({f"contenu_{nom}.csv", f"inventaire_{nom}.csv", f"html_{nom}.csv"}
+                        <= {f.name for f in dossier.iterdir()})  # mêmes fichiers que les concurrents
+
+    def test_plan_sans_collecte(self):  # test 13
+        demandes_a, demandes_b = [], []
+        site_a = servir(self, False, demandes=demandes_a)
+        site_b = servir(self, False, hote="127.0.0.2", demandes=demandes_b)
+        fichier = self.resultats([1, "google", site_a, "niche"], [2, "bing", site_b, "niche"])
+        sortie = io.StringIO()
+        with mock.patch("src.collecte.client.time.sleep"), contextlib.redirect_stdout(sortie):
+            code = main(["--resultats", str(fichier), "--dossier", str(self.dossier / "c"),
+                         "--delai", "2", "--schema", "http", "--plan"])
+        self.assertEqual(code, 0)
+        for demandes in (demandes_a, demandes_b):  # robots.txt, adresses de sitemap, page de départ
+            self.assertEqual(sorted(set(demandes)), ["/", "/robots.txt", "/sitemap.xml",
+                                                     "/sitemap_index.xml", "/wp-sitemap.xml"])
+            self.assertEqual(demandes.count("/"), 1)  # aucune page de contenu au-delà de l'accueil
+        dossier = self.dossier / "c"
+        self.assertEqual([f.name for f in dossier.iterdir()], ["plan.csv"])  # ni bilan, ni contenu
+        with (dossier / "plan.csv").open(encoding="utf-8") as f:
+            lignes = list(csv.DictReader(f))
+        self.assertEqual([l["site"] for l in lignes], [site_a, site_b])
+        self.assertEqual({l["urls_listees"] for l in lignes}, {"4"})
+        self.assertEqual({l["pages_prevues"] for l in lignes}, {"4"})  # 4 ≤ 1 000 : site entier
+        self.assertEqual({l["sitemaps"] for l in lignes}, {"3"})  # trois adresses usuelles, 404
+        self.assertEqual({l["duree_min_s"] for l in lignes}, {"14.0"})  # (3 + 4) × 2 s
+        self.assertEqual({l["sitemaps_non_lus"] for l in lignes}, {"0"})
+        self.assertIn("Total : 8 pages prévues sur 2 site(s)", sortie.getvalue())
+
+    def test_plan_signale_le_sitemap_non_lu(self):  # test 11 (--plan)
+        routes = {}
+        site = servir(self, False, routes=routes)
+        routes["/robots.txt"] = (200, f"User-agent: *\nSitemap: http://{site}/sm.xml".encode())
+        routes["/sm.xml"] = (503, b"")
+        fichier = self.resultats([1, "google", site, "niche"])
+        sortie = io.StringIO()
+        with mock.patch("src.collecte.client.time.sleep"), contextlib.redirect_stdout(sortie):
+            main(["--resultats", str(fichier), "--dossier", str(self.dossier / "c"),
+                  "--delai", "0", "--schema", "http", "--plan"])
+        self.assertIn("1 sitemap(s) non lu(s) : le site serait « partiel »", sortie.getvalue())
 
 
 if __name__ == "__main__":
