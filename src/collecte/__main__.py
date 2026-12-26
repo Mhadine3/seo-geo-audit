@@ -18,6 +18,7 @@ from urllib.parse import urlsplit
 from .client import DELAI_DEFAUT, ClientPoli
 from .decouverte import normaliser
 from .echantillon import PAR_SECTION, ecrire_effectifs
+from .archive import Archive
 from .langues import LANGUE_DEFAUT
 from .pages import (
     AIDE_DELAI, AIDE_LANGUE, AIDE_PAR_SECTION, _au_moins_un, _positif, compter_exclues,
@@ -50,8 +51,10 @@ def main(argv: list[str] | None = None) -> int:
         parser.error(f"URL invalide : {args.url}")
 
     client = ClientPoli(args.delai)
+    nom = re.sub(r"[^a-z0-9.-]+", "_", urlsplit(url).netloc)
+    archive = Archive(args.dossier / f"html_{nom}", args.dossier / f"html_{nom}.csv")
     decouverte, lignes, nb_repetes, effectifs = passage_unique(
-        url, client, args.par_section, langue=args.langue
+        url, client, args.par_section, langue=args.langue, archive=archive
     )
     for message in decouverte.avertissements:
         print(f"Attention : {message}", file=sys.stderr)
@@ -70,7 +73,6 @@ def main(argv: list[str] | None = None) -> int:
     print(f"URLs exclues par langue ({args.langue}) : {sum(exclues.values())}"
           + "".join(f" ; {p} {n}" for p, n in exclues.items()))
 
-    nom = re.sub(r"[^a-z0-9.-]+", "_", urlsplit(url).netloc)
     inventaire = args.dossier / f"inventaire_{nom}.csv"
     statuts = ecrire_inventaire(decouverte, lignes, inventaire)
     effectifs_csv = args.dossier / f"sections_{nom}.csv"
@@ -86,6 +88,7 @@ def main(argv: list[str] | None = None) -> int:
     analysees = resumer(lignes, nb_repetes)
     print(f"Inventaire écrit : {inventaire}")
     print(f"Effectifs par section : {effectifs_csv}")
+    print(f"HTML conservé : {archive.dossier} (index {archive.index})")
     print(f"Contenu écrit : {contenu}")
     return 0 if analysees else 1
 

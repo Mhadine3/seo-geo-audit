@@ -17,6 +17,7 @@ from xml.etree import ElementTree
 
 from bs4 import BeautifulSoup
 
+from .archive import maintenant
 from .client import TAILLE_MAX, ClientPoli, CollecteErreur
 
 SITEMAPS_USUELS = ("/sitemap.xml", "/sitemap_index.xml", "/wp-sitemap.xml")
@@ -40,6 +41,7 @@ class Decouverte:
     source: str = ""  # « sitemap » ou « liens de la page de départ »
     depart: str = ""  # URL de départ après redirection
     depart_html: bytes | None = None  # corps de la page de départ, déjà téléchargé
+    depart_le: str = ""  # instant (UTC, ISO 8601) où la page de départ a été reçue
     # URL -> adresse du premier sitemap qui la liste, sinon ORIGINE_DEPART ou ORIGINE_LIENS.
     origines: dict[str, str] = field(default_factory=dict)
     # URL -> préfixe de langue ou de pays qui la fait exclure (rempli par `passage_unique`).
@@ -125,6 +127,7 @@ def decouvrir(
         finale, html = client.telecharger(depart)
         depart = normaliser(finale) or depart
         resultat.depart_html = html
+        resultat.depart_le = maintenant()
         liens = lire_liens(html, finale)
     except CollecteErreur as erreur:
         resultat.avertissements.append(f"page de départ non lue — {erreur}")

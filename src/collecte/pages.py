@@ -25,6 +25,7 @@ from pathlib import Path
 from . import client as _client
 from .anti_robot import LIBELLE as ANTI_ROBOT
 from .anti_robot import verification_anti_robot
+from .archive import Archive, maintenant
 from .client import DELAI_DEFAUT, REDIRECTIONS_MAX, TYPES_HTML, ClientPoli, CollecteErreur
 from .contenu import Page, analyser, blocs_gabarit, blocs_repetes, compteurs
 from .decouverte import Decouverte, decouvrir, meme_site, normaliser, sections
@@ -35,7 +36,7 @@ COLONNES = [
     "url", "section", "statut_http", "erreur", "url_finale", "titre", "meta_description",
     "h1_nombre", "h1", "h2_nombre", "h2", "mots", "mots_code", "prix", "montants_nombre", "avis",
     "cta_nombre", "cta", "livraison", "retours", "offre_principale", "offres_meme_niveau",
-    "offres_nombre", "texte",
+    "offres_nombre", "texte", "collecte_le",
 ]
 def _positif(type_nombre):
     def convertir(texte: str):
@@ -81,14 +82,16 @@ def _deja_ecartee(statut: str) -> bool:
 
 
 def recuperer(
-    client: ClientPoli, url: str, connues: set[str]
-) -> tuple[str, str, str, Page | None]:
-    """Renvoie (statut HTTP, erreur, URL finale, page). Toute erreur devient un texte.
+    client: ClientPoli, url: str, connues: set[str], archive: Archive | None = None
+) -> tuple[str, str, str, Page | None, str]:
+    """Renvoie (statut HTTP, erreur, URL finale, page, instant). Toute erreur devient un texte.
 
     Une redirection interne est suivie, sauf vers une URL de `connues` : elle a déjà sa
     ligne, la compter deux fois fausserait les totaux. Les cibles suivies y sont ajoutées.
+    Le HTML d'une page reçue en 200 (ni erreur, ni vérification anti-robot) est conservé par
+    `archive` avant l'analyse. `instant` : moment de la première requête (UTC, ISO 8601).
     """
-    statut, finale = "", url
+    statut, finale, instant = "", url, maintenant()
     try:
         for _ in range(REDIRECTIONS_MAX + 1):
             reponse = client.page(finale)
@@ -97,62 +100,68 @@ def recuperer(
                 break
             cible = normaliser(reponse.redirection)
             if cible is None or not meme_site(cible, url):
-                return statut, f"redirige hors du site : {reponse.redirection}", finale, None
+                return statut, f"redirige hors du site : {reponse.redirection}", finale, None, instant
             if cible in connues:
-                return statut, f"redirige vers une page déjà listée : {cible}", finale, None
+                return statut, f"redirige vers une page déjà listée : {cible}", finale, None, instant
             connues.add(cible)
             finale = cible
         else:
-            return statut, "trop de redirections", finale, None
+            return statut, "trop de redirections", finale, None, instant
         if reponse.statut != 200:
-            return statut, f"HTTP {statut}", finale, None
+            return statut, f"HTTP {statut}", finale, None, instant
         if reponse.type_contenu not in TYPES_HTML:
-            return statut, f"pas du HTML ({reponse.type_contenu or 'type absent'})", finale, None
+            return statut, f"pas du HTML ({reponse.type_contenu or 'type absent'})", finale, None, instant
         protection = verification_anti_robot(reponse.corps)
         if protection:
-            return statut, f"{ANTI_ROBOT} ({protection}, HTTP {statut})", finale, None
-        return statut, "", finale, analyser(reponse.corps, reponse.encodage)
+            return statut, f"{ANTI_ROBOT} ({protection}, HTTP {statut})", finale, None, instant
+        if archive:
+            archive.garder(url, reponse.corps, reponse.encodage, instant)
+        return statut, "", finale, analyser(reponse.corps, reponse.encodage), instant
     except CollecteErreur as erreur:
-        return statut, str(erreur).removeprefix(f"{finale} : "), finale, None
+        return statut, str(erreur).removeprefix(f"{finale} : "), finale, None, instant
     except Exception as erreur:  # HTML pathologique : une page ne doit pas arrêter le site
         journal.debug("%s", finale, exc_info=True)
-        return statut, f"analyse impossible ({type(erreur).__name__})", finale, None
+        return statut, f"analyse impossible ({type(erreur).__name__})", finale, None, instant
 
 
 def collecter(
     inventaire: list[dict[str, str]], client: ClientPoli,
-    deja_lues: dict[str, tuple[str, bytes]] | None = None,
+    deja_lues: dict[str, tuple[str, bytes, str]] | None = None,
+    archive: Archive | None = None,
 ) -> tuple[list[dict[str, str | int]], int]:
     """Renvoie (lignes du CSV, nombre de blocs répétés retirés).
 
-    `deja_lues` : URL -> (URL finale, corps HTML) des pages déjà téléchargées, analysées sans
-    nouvelle requête.
+    `deja_lues` : URL -> (URL finale, corps HTML, instant de réception) des pages déjà
+    téléchargées, analysées sans nouvelle requête. `archive` : conserve le HTML des pages reçues.
     """
     deja_lues = deja_lues or {}
     # Visite répartie sur les sections, lignes remises dans l'ordre de l'inventaire à la fin.
     lignes: list[dict[str, str | int]] = [{} for _ in inventaire]
     pages: list[Page | None] = [None] * len(inventaire)
+    instants = [""] * len(inventaire)
     refus = 0
     interrompu = ""
     connues = {entree["url"] for entree in inventaire}
     for rang, position in enumerate(ordre_de_visite(inventaire), 1):
         entree = inventaire[position]
         url, connu = entree["url"], entree["statut_http"]
-        page, finale = None, ""
+        page, finale, instant = None, "", ""
         if interrompu:
             statut, erreur = connu, interrompu
         elif url in deja_lues:
-            finale, corps = deja_lues[url]
+            finale, corps, instant = deja_lues[url]
             protection = verification_anti_robot(corps)
             if protection:
                 statut, erreur = "200", f"{ANTI_ROBOT} ({protection}, HTTP 200)"
             else:
+                if archive:
+                    archive.garder(url, corps, None, instant)
                 statut, erreur, page = "200", "", analyser(corps)
         elif _deja_ecartee(connu):
             statut, erreur = connu, f"HTTP {connu} (étape 1)"
         else:
             try:
-                statut, erreur, finale, page = recuperer(client, url, connues)
+                statut, erreur, finale, page, instant = recuperer(client, url, connues, archive)
             except KeyboardInterrupt:
                 statut, erreur = connu, "non visitée (interruption)"
                 interrompu = erreur
@@ -179,18 +188,28 @@ def collecter(
             "erreur": erreur, "url_finale": finale if page else "",
         }
         pages[position] = page
+        instants[position] = instant
 
+    nb_repetes = calculer_compteurs(lignes, pages)
+    for ligne, instant in zip(lignes, instants):
+        ligne["collecte_le"] = instant
+    return lignes, nb_repetes
+
+
+def calculer_compteurs(lignes: list[dict], pages: list[Page | None]) -> int:
+    """Ajoute les compteurs de chaque page analysée à sa ligne ; renvoie le nombre de blocs
+    répétés retirés. Partagé par la collecte et le rejeu : même calcul, mêmes valeurs."""
     repetes = blocs_repetes((str(l["section"]), p) for l, p in zip(lignes, pages) if p)
     gabarit = blocs_gabarit(p for p in pages if p)
     for ligne, page in zip(lignes, pages):
         if page:
             ligne.update(compteurs(page, repetes, gabarit))
-    return lignes, len(repetes)
+    return len(repetes)
 
 
 def passage_unique(
     url: str, client: ClientPoli, par_section: int = PAR_SECTION,
-    max_sitemaps: int | None = None, langue: str = LANGUE_DEFAUT,
+    max_sitemaps: int | None = None, langue: str = LANGUE_DEFAUT, archive: Archive | None = None,
 ) -> tuple[Decouverte, list[dict[str, str | int]], int, dict[str, tuple[int, int]]]:
     """Découverte, filtre de langue, échantillon stratifié, puis contenu, une visite par page.
 
@@ -208,13 +227,15 @@ def passage_unique(
     retenues = decouverte.retenues
     if decouverte.urls and not retenues:
         decouverte.avertissements.append(f"aucune page dans la langue {langue}")
-    par_url = sections(retenues)
+    par_url = sections(decouverte.urls)  # les mêmes sections que l'inventaire écrit
     inventaire = [{"url": u, "section": par_url[u], "statut_http": ""} for u in retenues]
     deja_lues = {}
-    if decouverte.depart_html is not None and decouverte.depart in par_url:
-        deja_lues[decouverte.depart] = (decouverte.depart, decouverte.depart_html)
+    if decouverte.depart_html is not None and decouverte.depart in par_url and decouverte.depart in set(retenues):
+        deja_lues[decouverte.depart] = (decouverte.depart, decouverte.depart_html, decouverte.depart_le)
     inventaire, effectifs = echantillonner(inventaire, par_section, deja_lues)
-    lignes, nb_repetes = collecter(inventaire, client, deja_lues) if inventaire else ([], 0)
+    lignes, nb_repetes = collecter(inventaire, client, deja_lues, archive) if inventaire else ([], 0)
+    if archive and lignes:
+        archive.ecrire_index(lignes)
     return decouverte, lignes, nb_repetes, effectifs
 
 
@@ -306,9 +327,11 @@ def main(argv: list[str] | None = None) -> int:
     inventaire, effectifs = echantillonner(inventaire, args.par_section)
     journal.info("Échantillon : %d pages sur %d", len(inventaire), sum(t for t, _ in effectifs.values()))
 
-    lignes, nb_repetes = collecter(inventaire, ClientPoli(args.delai))
-
     site = args.inventaire.stem.removeprefix("inventaire_")
+    archive = Archive(args.inventaire.parent / f"html_{site}", args.inventaire.parent / f"html_{site}.csv")
+    lignes, nb_repetes = collecter(inventaire, ClientPoli(args.delai), archive=archive)
+    archive.ecrire_index(lignes)
+
     sortie = args.sortie or Path("data") / f"contenu_{site}.csv"
     ecrire_contenu(lignes, sortie)
     effectifs_csv = sortie.with_name(f"sections_{sortie.stem.removeprefix('contenu_')}.csv")

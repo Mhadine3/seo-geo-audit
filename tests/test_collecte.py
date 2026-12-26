@@ -22,6 +22,7 @@ from src.collecte import echantillon
 from src.collecte import pages as pages_collecte
 from src.collecte.echantillon import echantillonner, ordre_de_visite, rangs
 from src.collecte.langues import filtrer_langue
+from src.collecte.rejouer import main as main_rejeu
 from src.collecte.pages import delai_valide
 from src.collecte.pages import main as main_pages
 from src.collecte.decouverte import sections
@@ -462,6 +463,45 @@ class TestSiteLocal(unittest.TestCase):
 
         self.assertEqual(sans_date(normal), sans_date(inverse))  # sans coupure : même CSV, même ordre
         self.assertEqual([l[0] for l in normal[1:]], [l[0] for l in inverse[1:]])
+
+    def test_rejeu_refait_la_collecte_sans_requete(self):  # test 10
+        self.pages["/page-a"] = (200, b"<html><title>A</title><h1>Savon</h1><p>savon noir doux</p></html>")
+        self.pages["/page-b"] = (200, b"<html><title>B</title><h1>Argan</h1><p>huile d'argan bio</p></html>")
+        self.pages["/vieux"] = (301, b"")  # redirection interne vers l'accueil, déjà listé
+        self.pages["/image"] = (200, b"\x89PNG")  # page non HTML
+        s1 = self.pages["/s1.xml"][1].replace(
+            b"</urlset>", "".join(f"<url><loc>{self.base}{c}</loc></url>" for c in ("/page-a", "/page-b", "/vieux", "/image")).encode() + b"</urlset>")
+        self.pages["/s1.xml"] = (200, s1)
+        self.entetes = {"/page-a": {"Content-Type": "text/html; charset=utf-8"},
+                        "/page-b": {"Content-Type": "text/html"}, "/image": {"Content-Type": "image/png"}}
+        with tempfile.TemporaryDirectory() as dossier:
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                code = main(["--url", self.base, "--delai", "0", "--dossier", dossier])
+            self.assertEqual(code, 0)
+            racine = Path(dossier)
+            site = next(racine.glob("inventaire_*.csv")).stem.removeprefix("inventaire_")
+            lire = lambda chemin: list(csv.DictReader(chemin.open(encoding="utf-8", newline="")))
+            collecte = lire(racine / f"contenu_{site}.csv")
+            index = lire(racine / f"html_{site}.csv")
+            self.assertEqual([i["url"] for i in index], [c["url"] for c in collecte])  # tout l'échantillon
+            par_url = {i["url"].removeprefix(self.base): i for i in index}
+            self.assertEqual(par_url["/disparue"]["statut_http"], "404")
+            self.assertEqual(par_url["/disparue"]["fichier"], "")  # 404 : rien d'archivé, ligne gardée
+            self.assertIn("déjà listée", par_url["/vieux"]["erreur"])  # redirection interne
+            self.assertEqual(par_url["/vieux"]["fichier"], "")
+            self.assertIn("pas du HTML", par_url["/image"]["erreur"])  # page non HTML
+            self.assertEqual(par_url["/image"]["fichier"], "")
+            self.assertTrue(par_url["/page-a"]["fichier"].endswith(".html.gz"))
+            self.assertEqual(par_url["/page-a"]["encodage"], "utf-8")
+            self.assertRegex(par_url["/page-a"]["collecte_le"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\+00:00$")
+            self.assertEqual(sum(bool(i["fichier"]) for i in index), len([c for c in collecte if c["mots"] != ""]))
+
+            avant = len(self.requetes)
+            rejoue = racine / "rejoue.csv"
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                main_rejeu(["--dossier", dossier, "--site", site, "--sortie", str(rejoue)])
+            self.assertEqual(len(self.requetes), avant)  # aucune requête reçue par le serveur
+            self.assertEqual(rejoue.read_bytes(), (racine / f"contenu_{site}.csv").read_bytes())  # identique, octet pour octet
 
     def test_langue_de_bout_en_bout(self):
         s1 = self.pages["/s1.xml"][1].replace(

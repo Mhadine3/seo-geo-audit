@@ -30,6 +30,7 @@ from statistics import median
 from ..collecte.anti_robot import LIBELLE as ANTI_ROBOT
 from ..collecte.client import DELAI_DEFAUT, ECHEC_LOCAL, Cadence, ClientPoli
 from ..collecte.echantillon import PAR_SECTION, ecrire_effectifs
+from ..collecte.archive import Archive
 from ..collecte.langues import LANGUE_DEFAUT
 from ..collecte.pages import (
     AIDE_DELAI, AIDE_LANGUE, AIDE_PAR_SECTION, _au_moins_un, _positif, compter_exclues,
@@ -119,7 +120,7 @@ def analyser_site(
     """
     decouverte, lignes, _, effectifs = passage_unique(
         url, ClientPoli(options.delai, cadence), options.par_section, options.max_sitemaps,
-        options.langue,
+        options.langue, Archive(dossier / "html", dossier / f"html_{nom}.csv"),
     )
     if not decouverte.urls:
         remarque = " ; ".join(decouverte.avertissements)
