@@ -11,6 +11,7 @@ Le pipeline est validé genre de site par genre de site : voir [matrice-couvertu
 ## Méthode et limites
 
 - Pages publiques uniquement, `robots.txt` respecté, cadence de collecte limitée.
+- Concurrents : première page Google et Bing obtenue par l'API Apify (acteurs `apify/google-search-scraper` et `tri_angle/bing-search-scraper`, clé dans la variable `APIFY_TOKEN`, définie dans l'environnement ou dans un fichier `.env` ignoré par Git, jamais écrite dans le code) ; sans clé, ou avec `fusionner --captures`, lecture de pages enregistrées à la main. Brave par son API officielle si `BRAVE_API_KEY` est définie. Seuls l'adresse et le rang des résultats naturels sont utilisés.
 - Signaux publiquement observables uniquement : le rapport ne contient aucune estimation de trafic ou de ventes des concurrents.
 - Deux modèles : un classifieur de type de page (6 types, voir ci-dessous) et un clustering des archétypes concurrents (non supervisé, qualité évaluée par silhouette/cohérence, jamais par une « accuracy »).
 

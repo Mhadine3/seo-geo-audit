@@ -1,4 +1,4 @@
-"""Lecture des pages enregistrées, API Brave simulée et fusion des trois moteurs.
+"""Lecture des pages enregistrées, API Brave et Apify simulées, fusion des trois moteurs.
 
 Les pages reprennent la structure relevée sur Google et Bing le 24/12/2026, sites inventés.
 """
@@ -14,7 +14,7 @@ from pathlib import Path
 from unittest import mock
 
 from src.recherche import __main__ as cli
-from src.recherche import brave
+from src.recherche import apify, brave
 from src.recherche.captures import CaptureErreur, lire
 from src.recherche.fusion import fusionner
 
@@ -89,8 +89,8 @@ class TestCommande(unittest.TestCase):
         self.addCleanup(os.chdir, os.getcwd())
         os.chdir(temporaire.name)
 
-    def lancer(self, *arguments, cle=""):
-        with (mock.patch.dict(os.environ, {"BRAVE_API_KEY": cle}),
+    def lancer(self, *arguments, cle="", apify_cle=""):
+        with (mock.patch.dict(os.environ, {"BRAVE_API_KEY": cle, "APIFY_TOKEN": apify_cle}),
               contextlib.redirect_stdout(io.StringIO()) as sortie,
               contextlib.redirect_stderr(io.StringIO()) as erreurs):
             code = cli.main(list(arguments))
@@ -126,6 +126,59 @@ class TestCommande(unittest.TestCase):
         self.assertIn("BRAVE_API_KEY absente", erreurs)
         with chemin.open(encoding="utf-8") as fichier:
             self.assertEqual(next(csv.DictReader(fichier))["cercle"], "niche")
+
+    def test_google_et_bing_par_apify(self):
+        self.lancer("preparer", "--client", "moi.fr", "--requetes", "savon argan")
+        dossier = Path("data/recherche/moi.fr")
+        # Une capture présente est ignorée quand Apify répond.
+        (dossier / "google_1.html").write_bytes(google("savon argan", "https://capture.fr/"))
+
+        def element(*urls):
+            return [{"searchQuery": {"term": "Savon  argan", "page": 1},
+                     "paidResults": [{"url": "https://pub.fr/"}],
+                     "organicResults": [{"url": u, "type": "organic", "position": i}
+                                        for i, u in enumerate(urls, 1)]
+                                       + [{"url": "https://encart.fr/", "type": "product"}]}]
+
+        def repondre(adresse, **options):
+            reponse = mock.Mock()
+            reponse.json.return_value = (element("https://a.fr/", "https://www.moi.fr/")
+                                         if "google" in adresse else element("https://b.fr/"))
+            return reponse
+
+        with mock.patch.object(apify.requests, "post", side_effect=repondre) as appel:
+            code, _, _ = self.lancer("fusionner", "--client", "moi.fr", "--sans-brave",
+                                     apify_cle="jeton")
+        self.assertEqual(code, 0)
+        entrees = {a.args[0].split("/acts/")[1].split("/")[0]: a.kwargs for a in appel.call_args_list}
+        self.assertEqual(set(entrees), {"apify~google-search-scraper", "tri_angle~bing-search-scraper"})
+        self.assertEqual(entrees["apify~google-search-scraper"]["headers"]["Authorization"], "Bearer jeton")
+        self.assertEqual(entrees["apify~google-search-scraper"]["json"]["countryCode"], "fr")
+        self.assertEqual(entrees["tri_angle~bing-search-scraper"]["json"]["marketCode"], "fr-FR")
+        self.assertTrue((dossier / "apify_google.json").exists())
+
+        contenu = Path("data/resultats_moi.fr.csv").read_text(encoding="utf-8")
+        self.assertNotIn("jeton", contenu)
+        lignes = list(csv.DictReader(io.StringIO(contenu)))
+        self.assertEqual([(l["site"], l["source"], l["rang"]) for l in lignes], [
+            ("a.fr", "google", "1"), ("www.moi.fr", "google", "2"), ("b.fr", "bing", "1"),
+        ])
+
+    def test_apify_en_echec_repli_sur_les_captures(self):
+        self.lancer("preparer", "--client", "moi.fr", "--requetes", "savon argan")
+        (Path("data/recherche/moi.fr") / "google_1.html").write_bytes(
+            google("savon argan", "https://capture.fr/"))
+        refus = mock.Mock(status_code=401)
+        reponse = mock.Mock()
+        reponse.raise_for_status.side_effect = apify.requests.HTTPError(response=refus)
+        with mock.patch.object(apify.requests, "post", return_value=reponse):
+            code, _, erreurs = self.lancer("fusionner", "--client", "moi.fr", "--sans-brave",
+                                           apify_cle="mauvais")
+        self.assertEqual(code, 0)
+        self.assertIn("Apify non pris en compte : google : HTTP 401", erreurs)
+        self.assertIn("Manque : bing_1.html", erreurs)
+        contenu = Path("data/resultats_moi.fr.csv").read_text(encoding="utf-8")
+        self.assertIn("capture.fr", contenu)
 
 
 if __name__ == "__main__":

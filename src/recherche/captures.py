@@ -1,8 +1,9 @@
 """Lecture d'une première page Google ou Bing enregistrée depuis le navigateur.
 
-Aucune requête réseau ici : le robots.txt des deux moteurs interdit /search aux robots, la page
-est donc ouverte et enregistrée par une personne. Seuls les résultats naturels sont lus :
-publicités, vidéos et « Autres questions » sont ignorées.
+Aucune requête réseau ici : la page est ouverte et enregistrée par une personne. Voie de
+secours quand Apify n'est pas utilisé (pas de APIFY_TOKEN, ou `fusionner --captures`).
+Seuls les résultats naturels sont lus : publicités, vidéos et « Autres questions » sont
+ignorées.
 """
 
 from __future__ import annotations
