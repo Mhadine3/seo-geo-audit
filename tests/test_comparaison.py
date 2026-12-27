@@ -9,7 +9,9 @@ from fractions import Fraction
 from pathlib import Path
 
 from src.comparaison import __main__ as cli
+from src.comparaison.arbre import Entree, construire
 from src.comparaison.comparer import Page, Site, comparer
+from src.comparaison.expressions import Extracteur, niveau
 from src.comparaison.statuts import ABSENT, COUVERT, FAIBLE, NON_RETENU, POINT_FORT, SANS_PAGE, statut
 from src.comparaison.termes import cle_terme, nettoyer_titres
 
@@ -73,11 +75,14 @@ class TestStatuts(unittest.TestCase):
         self.assertEqual([(l["terme"], l["concurrents_couvrants"]) for l in lignes], [("savon", 3)])
 
     def test_nom_de_la_boutique_retire_sans_toucher_un_titre_minoritaire(self):  # test 3
-        titres = ["Savon | Maison X", "Crème – Maison X", "Huile - Maison X", "Gel · Maison X", "Mon avis | Autre"]
-        self.assertEqual(nettoyer_titres(titres), ["Savon", "Crème", "Huile", "Gel", "Mon avis | Autre"])
-        # « Autre » n'est dans que 1 titre sur 5 : conservé ; « - » sans espaces ne sépare pas
+        # 24 titres : « Maison X » en finit 23 (plus de la moitié) ; « Autre » en finit 1 sur 25 (4 %, sous 5 %)
+        titres = ["Savon | Maison X", "Crème – Maison X", "Huile - Maison X", "Gel · Maison X"]
+        titres += [f"Page {k} | Maison X" for k in range(20)] + ["Mon avis | Autre"]
+        nets = nettoyer_titres(titres)
+        self.assertEqual(nets[:4], ["Savon", "Crème", "Huile", "Gel"])
+        self.assertEqual(nets[-1], "Mon avis | Autre")  # dernier segment à 1 titre sur 25 : conservé
+        # « - » sans espaces ne sépare pas ; la moitié exacte suffit (2 sur 4)
         self.assertEqual(nettoyer_titres(["Eau-de-toilette", "Eau-de-toilette", "Rose"]), ["", "", "Rose"])
-        # la moitié exacte suffit (2 sur 4)
         self.assertEqual(nettoyer_titres(["A | Nom", "B | Nom", "C", "D"]), ["A", "B", "C", "D"])
         # et le nom de boutique ne devient pas un mot-clé
         pages = [Page(f"https://x/{i}", f"Page {i} | Boutiquenom", "", FILLER, "produit") for i in range(4)]
@@ -106,6 +111,9 @@ class TestStatuts(unittest.TestCase):
             self.assertEqual(sorties[0], sorties[1])
             texte = (racine / "comparaison.csv").read_text(encoding="utf-8")
             self.assertIn("K0001", texte)
+            self.assertEqual(texte.split("\n", 1)[0].split(",")[:10], [
+                "id", "terme", "niveau", "statut", "concurrents_couvrants", "concurrents_total",
+                "mediane_part_dediees", "theme", "parent", "repliee_dans"])
             self.assertNotIn("marquex", texte)  # la marque est écartée
 
     def test_site_partiel_ne_compte_pas_dans_le_denominateur(self):  # test 6
@@ -119,6 +127,135 @@ class TestStatuts(unittest.TestCase):
         concurrents = six(3)
         concurrents[0] = site("c0", 10, 1, mesure=False)
         self.assertIsNone(ligne(site("client", 10, 0, 0), concurrents))
+
+
+def entree(cle, statut="absent", couvrants=3, pages=10, forme=None):
+    return Entree(cle, forme or cle, statut, couvrants, Fraction(1, 10), pages)
+
+
+class TestNiveaux(unittest.TestCase):
+    """Amendement 006 du 27/12/2026 : trois niveaux, repli, arbre."""
+
+    def test_meme_expression_quelle_que_soit_l_ecriture(self):
+        extracteur = Extracteur()
+        for texte in ("huile d'argan bio", "huile bio d'argan", "huile d'argan", "Huile biologique d'Argan"):
+            self.assertEqual(extracteur.termes(texte)["huile argan"], {"huile d'argan"}, texte)
+        self.assertEqual(set(extracteur.termes("huile d'argan bio")), {"huile", "argan", "huile argan"})  # « bio » n'est pas un mot-clé
+        # les trois niveaux sont présents, avec leur forme affichée complète (mots de liaison compris)
+        trouves = extracteur.termes("cube de savon de Marseille")
+        self.assertEqual(
+            sorted((niveau(len(c.split())), min(f)) for c, f in trouves.items() if "savon" in c.split() and "cube" in c.split()),
+            [("précision", "cube de savon de marseille"), ("sujet", "cube de savon")])
+        self.assertEqual({niveau(len(c.split())) for c in trouves}, {"thème", "sujet", "précision"})
+        self.assertEqual(max(len(c.split()) for c in extracteur.termes("a1 savon doux bio pour peau fine rose")), 4)
+
+    def test_les_mots_vides_et_les_signes_coupent(self):
+        extracteur = Extracteur()
+        for texte, interdit in [
+            ("beurre de karité sans parfum", "karite parfum"), ("savon et parfum", "savon parfum"),
+            ("savon, parfum", "savon parfum"), ("savon (rose) parfum", "savon parfum"),
+            ("savon - parfum", "savon parfum"), ("savon 500 ml parfum", "savon parfum"),
+            ("savon 125g parfum", "savon parfum"), ("savon avec parfum", "savon parfum"),
+            ("crème mains au lait", "creme main lait"),  # finit par « lait » : un morceau
+            ("savon de savon", "savon savon"),  # répète un mot
+        ]:
+            self.assertNotIn(interdit, extracteur.termes(texte), texte)
+        self.assertIn("karite", extracteur.termes("beurre de karité sans parfum"))
+        self.assertNotIn("karite sans", extracteur.termes("beurre de karité sans parfum"))
+        self.assertNotIn("sans", extracteur.termes("beurre de karité sans parfum"))
+        self.assertIn("lait", extracteur.termes("crème mains au lait"))  # le mot seul reste un thème
+        self.assertIn("porte savon", extracteur.termes("porte-savon"))  # un tiret sans espaces ne coupe pas
+
+    def test_bio_ignore_partout_pages_dediees_et_mentions(self):
+        concurrents = [Site(f"c{i}", [Page(f"https://c{i}/{k}", "Huile d'argan bio" if k == 0 else f"page {k}", "", FILLER, "produit")
+                                      for k in range(10)]) for i in range(6)]
+        client = Site("client", [Page("https://client/0", "autre", "", "notre huile bio d'argan", "produit")]
+                      + [Page(f"https://client/{k}", f"page {k}", "", FILLER, "produit") for k in range(1, 10)])
+        lignes = {l["terme"]: l for l in comparer(client, concurrents, AUCUNE_MARQUE).lignes}
+        self.assertEqual(lignes["huile d'argan"]["statut"], SANS_PAGE)  # mention du client, aucune page dédiée
+        self.assertEqual(lignes["huile d'argan"]["mentions:client"], 1)
+        self.assertNotIn("bio", lignes)
+
+    def test_signature_a_deux_variantes_retiree_un_sujet_au_milieu_reste(self):
+        # cas argasol : deux signatures, aucune n'atteint la moitié des titres (12 et 8 sur 40)
+        titres = [f"Produit {k} | Boutique artisanale Française" for k in range(12)]
+        titres += [f"Produit {k} | Boutique artisanale Française BIO" for k in range(12, 20)]
+        titres += ["Gel | Savon de Marseille | Boutique artisanale Française"]
+        titres += [f"Rubrique {k}" for k in range(19)] + ["Solo"]
+        nets = nettoyer_titres(titres)
+        self.assertEqual(nets[0], "Produit 0")
+        self.assertEqual(nets[12], "Produit 12")
+        self.assertEqual(nets[20], "Gel | Savon de Marseille")  # le sujet du milieu reste, seule la signature part
+        self.assertEqual(nets[-1], "Solo")  # un titre d'un seul segment garde son segment
+        # deux passes : « BIO » part d'abord (10 titres sur 41) ; la signature n'en terminait qu'un seul (2,4 %)
+        # et ne termine 11 titres qu'une fois « BIO » retiré
+        deux = [f"Produit {k} | Signature | BIO" for k in range(10)] + ["Autre | Signature"]
+        deux += [f"Rubrique {k}" for k in range(30)]
+        nets2 = nettoyer_titres(deux)
+        self.assertEqual((nets2[0], nets2[10]), ("Produit 0", "Autre"))
+        # limite exacte des 5 % : 2 titres sur 40 retirés, 1 sur 40 gardé
+        quarante = ["Rubrique %d" % k for k in range(36)] + ["Gel | Fin"] * 2 + ["Gel | Fin rare", "Gel | Fin"]
+        quarante = ["Rubrique %d" % k for k in range(37)] + ["Gel | Fin", "Gel | Fin", "Rose | Fin rare"]
+        self.assertEqual(nettoyer_titres(quarante)[-3:], ["Gel", "Gel", "Rose | Fin rare"])
+        # un dernier segment qui contient un mot de marque est retiré même s'il est rare
+        marques = (frozenset({"argasol"}), frozenset())
+        self.assertEqual(nettoyer_titres(["Gel | Savon d'Argasol"] + ["Sans titre %d" % k for k in range(30)], marques)[0], "Gel")
+
+    def test_page_legale_ignoree_chez_un_concurrent_comptee_chez_le_client(self):
+        concurrents = [site(f"c{i}", 10, 1) for i in range(3)] + [site(f"c{i}", 10, 1, famille="information") for i in range(3, 6)]
+        client = site("client", 10, 1, famille="information")
+        l = ligne(client, concurrents)
+        self.assertEqual((l["concurrents_couvrants"], l["dediees:client"]), (3, 1))
+        self.assertEqual(l["pages:c4"], 10)  # le nombre de pages analysées ne change pas
+        self.assertEqual(l["mentions:c4"], 1)  # une mention reste une mention
+        self.assertEqual(l["dediees:c4"], 0)
+        self.assertIsNone(ligne(site("client", 10, 0), [site(f"c{i}", 10, 1, famille="information") for i in range(6)]))
+
+    def test_repli_juste_a_80_pour_cent_pas_en_dessous_jamais_un_mot_seul(self):
+        court = entree("savon mural", pages=15)
+        # 12 sur 15 = 80 % exactement : replié ; 11 sur 15 : non
+        for pages, replie in ((12, True), (11, False)):
+            arbre = construire([court, entree("porte savon mural", pages=pages), entree("savon", couvrants=6, pages=40),
+                                entree("mural", couvrants=6, pages=15), entree("porte", couvrants=6, pages=15)])
+            self.assertEqual("savon mural" in arbre.repli, replie, pages)
+            self.assertNotIn("mural", arbre.repli)  # un mot seul n'est jamais replié
+            self.assertNotIn("savon", arbre.repli)
+        arbre = construire([court, entree("porte savon mural", pages=15), entree("mural", pages=15, couvrants=6)])
+        self.assertEqual(arbre.repli["savon mural"].cle, "porte savon mural")
+        self.assertNotIn("mural", arbre.repli)
+        # le repli ne vaut que pour les manques : un « couvert » plus long ne replie rien
+        arbre = construire([court, entree("porte savon mural", statut="couvert", pages=15)])
+        self.assertEqual(arbre.repli, {})
+
+    def test_arbre_precision_sous_son_sujet_sujet_sous_son_mot_le_moins_repandu(self):
+        entrees = [
+            entree("savon", statut="couvert", couvrants=6, pages=100), entree("marseille", couvrants=6, pages=20),
+            entree("cube", statut="point fort", couvrants=2, pages=1),  # chez 2 concurrents seulement : pas un thème possible
+            entree("savon marseille", pages=15), entree("cube savon marseille", pages=7),
+            entree("cube savon marseille blanc", pages=3), entree("savon blanc", pages=9),
+        ]
+        arbre = construire(entrees)
+        self.assertEqual(arbre.theme["savon marseille"].cle, "marseille")  # pas « savon », qui est partout
+        self.assertEqual(arbre.parent["cube savon marseille"].cle, "savon marseille")
+        self.assertEqual(arbre.parent["cube savon marseille blanc"].cle, "cube savon marseille")  # le plus long d'abord
+        self.assertEqual(arbre.theme["cube savon marseille blanc"].cle, "marseille")
+        self.assertEqual(arbre.theme["savon blanc"].cle, "savon")  # « blanc » n'est pas un thème : il reste « savon »
+        # aucune expression perdue ni en double : chacune est repliée ou dans l'arbre, une seule fois
+        vues = []
+        def parcourir(e):
+            vues.append(e.cle)
+            for enfant in arbre.enfants.get(e.cle, []):
+                parcourir(enfant)
+        for theme in arbre.themes:
+            for e in arbre.sous_theme[theme.cle]:
+                parcourir(e)
+        attendues = {e.cle for e in entrees if e.nb_mots >= 2 and e.cle not in arbre.repli}
+        self.assertEqual(sorted(vues), sorted(attendues))
+        self.assertEqual(len(vues), len(set(vues)))
+        self.assertEqual(arbre.rangees, len(attendues))
+        # mots seuls sans expression : « cube » (manque à 2 concurrents seulement) n'est pas un manque ; « marseille » a des expressions
+        self.assertEqual([e.cle for e in arbre.a_verifier], [])
+        self.assertEqual([e.cle for e in construire([entree("gommage", couvrants=4)]).a_verifier], ["gommage"])
 
 
 def fabriquer(racine):
