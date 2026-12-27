@@ -88,7 +88,7 @@ def comparer(client: Site, concurrents: list[Site], marques, exclusions=frozense
                 for portee in _portees(page):
                     dediees[cle][site.nom][portee] += 1
                 urls[cle][site.nom].append(page.url)
-    univers = set(dediees)
+    univers = set().union(*cles_dediees.values())  # tout mot-clé d'un titre ou d'un H1, page légale comprise
 
     # Phase B : mentions = mots-clés du texte, du titre ou du H1 (même extraction).
     mentions: dict[str, dict[str, Counter]] = defaultdict(lambda: defaultdict(Counter))

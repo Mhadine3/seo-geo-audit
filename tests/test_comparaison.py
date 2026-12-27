@@ -211,6 +211,13 @@ class TestNiveaux(unittest.TestCase):
         self.assertEqual(l["dediees:c4"], 0)
         self.assertIsNone(ligne(site("client", 10, 0), [site(f"c{i}", 10, 1, famille="information") for i in range(6)]))
 
+    def test_les_mots_cles_etudies_comptent_aussi_les_pages_legales(self):
+        client = site("client", 10, 0)
+        normal = comparer(client, [site(f"c{i}", 10, 1) for i in range(6)], AUCUNE_MARQUE)
+        legal = comparer(client, [site(f"c{i}", 10, 1, famille="information") for i in range(6)], AUCUNE_MARQUE)
+        self.assertEqual(legal.termes_etudies, normal.termes_etudies)  # même univers, statuts différents
+        self.assertEqual(legal.lignes, [])  # mais plus aucune page dédiée chez les concurrents
+
     def test_repli_juste_a_80_pour_cent_pas_en_dessous_jamais_un_mot_seul(self):
         court = entree("savon mural", pages=15)
         # 12 sur 15 = 80 % exactement : replié ; 11 sur 15 : non
