@@ -1,0 +1,34 @@
+# Shopify : sites de boutique hébergés. La page déclare son gabarit dans la classe de <body> (template-…).
+nom = "shopify"
+boutique = true
+pieges = [
+  "template-collection sert aussi la liste des collections (template-list-collections : non classée ici).",
+  "L'accueil (template-index), le panier et la recherche sont des pages d'information.",
+]
+
+[signatures]
+fichiers = ["cdn.shopify.com", "Shopify.theme"]
+generator = []
+
+[gabarits]
+# La première classe de cette liste présente sur la page décide.
+body = [
+  { classe = "template-product", famille = "produit" },
+  { classe = "template-collection", famille = "catégorie" },
+  { classe = "template-article", famille = "éditorial" },
+  { classe = "template-blog", famille = "éditorial" },
+  { classe = "template-page", famille = "information" },
+  { classe = "template-index", famille = "information" },
+  { classe = "template-search", famille = "information" },
+  { classe = "template-cart", famille = "information" },
+]
+
+[adresses]
+dossiers_information = ["pages", "policies", "search"]
+dossiers_editorial = ["blogs"]
+
+[sitemaps]
+type_categorie = ['sitemap_collections_\d+\.xml']
+type_produit = ['sitemap_products_\d+\.xml']
+type_editorial = ['sitemap_blogs_\d+\.xml']
+structure_information = ['sitemap_pages_\d+\.xml']

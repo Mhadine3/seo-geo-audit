@@ -106,7 +106,8 @@ class TestStatuts(unittest.TestCase):
             for _ in range(2):
                 with contextlib.redirect_stdout(io.StringIO()):
                     self.assertEqual(cli.main(["--dossier", str(racine), "--client", "client.fr",
-                                               "--marques", str(racine / "marques.csv")]), 0)
+                                               "--marques", str(racine / "marques.csv"),
+                                               "--exclusions", str(racine / "exclusions.csv")]), 0)
                 sorties.append({n: (racine / n).read_bytes() for n in ("comparaison.csv", "familles.csv", "comparaison.md")})
             self.assertEqual(sorties[0], sorties[1])
             texte = (racine / "comparaison.csv").read_text(encoding="utf-8")
@@ -284,6 +285,8 @@ def fabriquer(racine):
     with (racine / "marques.csv").open("w", newline="", encoding="utf-8-sig") as f:
         w = csv.writer(f, delimiter=";"); w.writerow(["site", "marque", "type", "terme"])
         w.writerow(["client.fr", "marquex", "mot", "marquex"])
+    with (racine / "exclusions.csv").open("w", newline="", encoding="utf-8-sig") as f:
+        w = csv.writer(f, delimiter=";"); w.writerow(["terme"]); w.writerow(["boutique en ligne"])
 
 
 if __name__ == "__main__":

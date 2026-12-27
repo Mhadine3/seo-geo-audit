@@ -1,0 +1,32 @@
+# WooCommerce : WordPress avec boutique. Il l'emporte sur WordPress, qui est toujours présent avec lui.
+nom = "woocommerce"
+boutique = true
+pieges = [
+  "L'accueil contient des produits sans être une catégorie : la classe « home » en fait une page d'information.",
+  "La page boutique (post-type-archive-product) liste les produits : catégorie.",
+  "« woocommerce-page » est aussi sur le compte et le panier : jamais un gabarit de produit ou de catégorie.",
+]
+
+[signatures]
+fichiers = ["/wp-content/plugins/woocommerce/"]
+generator = []
+
+[gabarits]
+# « home » avant « page » : l'accueil porte souvent les deux.
+body = [
+  { classe = "single-product", famille = "produit" },
+  { classe = "tax-product_cat", famille = "catégorie" },
+  { classe = "post-type-archive-product", famille = "catégorie" },
+  { classe = "single-post", famille = "éditorial" },
+  { classe = "category", famille = "éditorial" },
+  { classe = "blog", famille = "éditorial" },
+  { classe = "home", famille = "information" },
+  { classe = "page", famille = "information" },
+]
+
+[adresses]
+dossiers_editorial = ["blog"]
+
+[sitemaps]
+type_categorie = ['product_cat[-_.].*', 'wp-sitemap-taxonomies-product_cat-\d+\.xml']
+type_produit = ['product-sitemap\d*\.xml', 'wp-sitemap-posts-product-\d+\.xml']

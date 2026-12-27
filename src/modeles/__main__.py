@@ -25,7 +25,9 @@ from .classifieur import (
     separer, separer_fr, textes,
 )
 from .corpus import convertir, telecharger
-from .familles import FAMILLES, INDETERMINEE, contexte_site, famille
+from ..plateformes.profils import INCONNUE
+from ..plateformes.reconnaissance import ArchiveSite, gabarit as lire_gabarit, plateforme_du_site
+from .familles import FAMILLES, INDETERMINEE, contexte_site, famille, famille_declaree_par_sitemap
 from .regles import TYPES
 
 CORPUS = Path("data/corpus_wcxb.csv")
@@ -37,7 +39,7 @@ RAPPORT_FR = Path("data/evaluation_type_page_fr.md")
 COLONNES = ["type_de_page", "type_source", "type_confiance", "type_langue", "type_modele",
             "type_langue_repli"]
 _ANCIENNES = ["type_regle"]
-FAMILLES_COLONNES = ["famille", "famille_source"]  # calculées après les types : `predire` les retire
+FAMILLES_COLONNES = ["famille", "famille_source", "plateforme", "gabarit"]  # calculées après les types : `predire` les retire
 
 
 def _lire(chemin: Path) -> pd.DataFrame:
@@ -260,17 +262,34 @@ def _familles(contenu: Path) -> int:
     except (OSError, KeyError):
         print(f"Inventaire ou colonne sitemap_origine absents ({inventaire}) : "
               "structure du sitemap non utilisée, CMS lu sur les pages du contenu.")
-    contexte = contexte_site(urls)
+    nom_site = contenu.stem.removeprefix("contenu_")
+    archive = ArchiveSite(contenu.parent, nom_site)
+    plateforme = plateforme_du_site(archive) if archive else INCONNUE
+    if not archive:
+        print(f"HTML archivé absent ({archive.index}) : plateforme inconnue, ni gabarit ni conflit.")
+    contexte = contexte_site(urls, plateforme)
     analysees = site["mots"] != ""
     ajouts = pd.DataFrame("", index=site.index, columns=FAMILLES_COLONNES)  # vide = page non analysée
+    conflits = []
     for ligne in site.index[analysees]:
-        page = {**site.loc[ligne].to_dict(), "sitemap_origine": origines.get(site.at[ligne, "url"], "")}
-        ajouts.loc[ligne] = famille(page, contexte)
+        url = site.at[ligne, "url"]
+        page = {**site.loc[ligne].to_dict(), "sitemap_origine": origines.get(url, "")}
+        lu, par_gabarit = lire_gabarit(
+            plateforme, url, archive.html(url) if plateforme != INCONNUE else None)
+        page["gabarit_famille"] = par_gabarit
+        nom_famille, source = famille(page, contexte)
+        ajouts.loc[ligne] = [nom_famille, source, plateforme, lu]
+        declaree = famille_declaree_par_sitemap(page)
+        if source == "gabarit" and declaree and declaree != par_gabarit:  # le gabarit décide ; on le note
+            conflits.append([url, plateforme, lu, par_gabarit, declaree])
+    pd.DataFrame(conflits, columns=["url", "plateforme", "gabarit", "famille_gabarit", "famille_sitemap"]).to_csv(
+        contenu.with_name("conflits_plateforme.csv"), index=False, encoding="utf-8")
     provisoire = contenu.with_name(contenu.name + ".tmp")
     pd.concat([site, ajouts], axis=1).to_csv(provisoire, index=False, encoding="utf-8")
     provisoire.replace(contenu)
     n = int(analysees.sum())
-    print(f"Familles : {n} pages analysées" + (" (site PrestaShop)" if contexte["prestashop"] else ""))
+    print(f"Familles : {n} pages analysées" + (" (site PrestaShop)" if contexte["prestashop"] else "")
+          + f", plateforme {plateforme}, {len(conflits)} conflit(s) gabarit / sitemap")
     for nom in (*FAMILLES, INDETERMINEE):
         print(f"  {int((ajouts['famille'] == nom).sum()):>6}  {nom}")
     for source, nombre in ajouts.loc[analysees, "famille_source"].value_counts().items():

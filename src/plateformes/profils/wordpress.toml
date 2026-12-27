@@ -1,0 +1,22 @@
+# WordPress sans boutique : ni produit ni catégorie de produits.
+nom = "wordpress"
+boutique = false
+pieges = ["Un site WordPress avec WooCommerce est reconnu comme WooCommerce, jamais comme WordPress."]
+
+[signatures]
+fichiers = ["/wp-content/", "/wp-includes/"]
+generator = ["wordpress"]
+
+[gabarits]
+body = [
+  { classe = "single-post", famille = "éditorial" },
+  { classe = "category", famille = "éditorial" },
+  { classe = "blog", famille = "éditorial" },
+  { classe = "home", famille = "information" },
+  { classe = "page", famille = "information" },
+]
+
+[sitemaps]
+type_editorial = ['post-sitemap\d*\.xml', 'wp-sitemap-posts-post-\d+\.xml']
+structure_editorial = ['category-sitemap\d*\.xml']
+structure_information = ['page-sitemap\d*\.xml', 'wp-sitemap-posts-page-\d+\.xml']

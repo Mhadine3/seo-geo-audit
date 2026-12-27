@@ -1,0 +1,18 @@
+# Oxatis (appelée « PowerBoutique » dans le code) : pas de classe de <body> ; le gabarit est dans l'adresse.
+nom = "oxatis"
+boutique = true
+pieges = [
+  "Le motif le plus long d'abord : « -c2x » ne doit pas lire « -c102x ».",
+  "Le suffixe est cherché dans le dernier segment de l'adresse seulement.",
+]
+
+[signatures]
+fichiers = []
+generator = ["oxatis"]
+
+[adresses]
+suffixes = [
+  { motif = '-c1200x\d+$', famille = "éditorial" },
+  { motif = '-c102x\d+$', famille = "catégorie" },
+  { motif = '-c2x\d+$', famille = "produit" },
+]

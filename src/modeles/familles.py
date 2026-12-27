@@ -3,9 +3,15 @@
 « Information » réunit service, autre et accueil. Le modèle ne décide pas ici : une page que
 rien de sûr ne classe est « indéterminée », comptée et affichée, jamais devinée. `type_de_page`
 et les colonnes `type_*` ne sont pas modifiés ; deux colonnes s'ajoutent, `famille` et
-`famille_source` (« sitemap », « structure », « règle »).
+`famille_source` (« gabarit », « sitemap », « structure », « règle ») ; `plateforme` et `gabarit` s'y
+ajoutent quand le HTML archivé est lu.
+
+Plateforme reconnue (profils dans `src/plateformes/`) : le gabarit de la page, lu dans le HTML
+archivé (classe de `<body>`, ou suffixe d'adresse pour Oxatis), décide en premier (source « gabarit »).
+Plateforme inconnue : aucune ligne ne change, l'ordre est celui d'avant les profils.
 
 La première ligne qui s'applique décide :
+  0. plateforme reconnue et gabarit connu : la famille du gabarit ;
   1. `type_source` = sitemap : le type déclaré ;
   2. premier dossier `blog` ou `blogs`, ou sitemap `category-sitemap.xml` : éditorial ;
   3. `type_source` = règle : produit, catégorie, éditorial ; service, autre, accueil : information ;
@@ -23,53 +29,65 @@ import re
 from collections.abc import Iterable, Mapping
 from urllib.parse import unquote, urlsplit
 
+from ..plateformes.profils import (
+    INCONNUE, dossiers_editorial, dossiers_information, profils, suffixes_adresse,
+)
 from .regles import _segments
 from .sitemaps import structure_declaree
 
 FAMILLES = ("produit", "catégorie", "éditorial", "information")
 INDETERMINEE = "indéterminée"
-PRESTASHOP_MIN = 20  # adresses /dossier/N-nom.html nécessaires pour reconnaître PrestaShop
-
-_PRESTASHOP = re.compile(r"/(?:[a-z]{2}(?:[-_][a-z]{2})?/)?[^/]+/\d+-[^/]+\.html", re.IGNORECASE)
-_CATEGORIE_PRESTASHOP = re.compile(r"\d+-[^/.]+")
-_DOSSIERS_INFORMATION = frozenset({"pages", "policies", "search"})
-_POWERBOUTIQUE = (  # le plus long motif d'abord : « -c2x » ne doit pas lire « -c102x »
-    (re.compile(r"-c1200x\d+$"), "éditorial"),
-    (re.compile(r"-c102x\d+$"), "catégorie"),
-    (re.compile(r"-c2x\d+$"), "produit"),
-)
 _VERS_FAMILLE = {
     "produit": "produit", "catégorie": "catégorie", "éditorial": "éditorial",
     "service": "information", "autre": "information", "accueil": "information",
 }
 
 
-def contexte_site(urls: Iterable[str]) -> dict[str, bool]:
-    """Ce que les adresses du site disent de son CMS (PrestaShop : au moins 20 /dossier/N-nom.html)."""
-    n = sum(bool(_PRESTASHOP.fullmatch(urlsplit(u).path)) for u in urls)
-    return {"prestashop": n >= PRESTASHOP_MIN}
+def _prestashop():
+    """Motifs d'adresse de PrestaShop, lus dans son profil."""
+    p = profils()["prestashop"]
+    return re.compile(p.fiche_produit, re.IGNORECASE), re.compile(p.categorie), p.seuil_fiches, p.dossier_numero_information
 
 
-def famille(page: Mapping[str, str], contexte: Mapping[str, bool]) -> tuple[str, str]:
-    """(famille, source) d'une page analysée : `url`, `type_de_page`, `type_source`, `sitemap_origine`."""
+def contexte_site(urls: Iterable[str], plateforme: str = INCONNUE) -> dict:
+    """Ce que le site dit de lui : CMS lu dans les adresses (PrestaShop : au moins 20 /dossier/N-nom.html)
+    et plateforme reconnue dans le HTML (« inconnue » sans archive)."""
+    fiche, _, seuil, _ = _prestashop()
+    n = sum(bool(fiche.fullmatch(urlsplit(u).path)) for u in urls)
+    return {"prestashop": n >= seuil, "plateforme": plateforme}
+
+
+def famille_declaree_par_sitemap(page: Mapping[str, str]) -> str:
+    """La famille que le sitemap d'origine déclare, ou « »."""
+    if page.get("type_source", "") == "sitemap" and page.get("type_de_page", "") in FAMILLES:
+        return page["type_de_page"]
+    return structure_declaree(page.get("sitemap_origine")) or ""
+
+
+def famille(page: Mapping[str, str], contexte: Mapping) -> tuple[str, str]:
+    """(famille, source) d'une page analysée : `url`, `type_de_page`, `type_source`, `sitemap_origine`,
+    et `gabarit_famille` (famille que donne le gabarit, quand la plateforme est reconnue)."""
+    if contexte.get("plateforme", INCONNUE) != INCONNUE and page.get("gabarit_famille") in FAMILLES:
+        return page["gabarit_famille"], "gabarit"
     source, type_page = page.get("type_source", ""), page.get("type_de_page", "")
     if source == "sitemap" and type_page in FAMILLES:
         return type_page, "sitemap"
     segments = _segments(page["url"])
     structure = structure_declaree(page.get("sitemap_origine"))
-    if (segments and segments[0] in ("blog", "blogs")) or structure == "éditorial":
+    if (segments and segments[0] in dossiers_editorial()) or structure == "éditorial":
         return "éditorial", "structure"
     if source == "règle" and type_page in _VERS_FAMILLE:
         return _VERS_FAMILLE[type_page], "règle"
-    if (structure == "information" or (segments and segments[0] in _DOSSIERS_INFORMATION)
-            or (len(segments) == 2 and segments[0] == "content" and segments[1][:1].isdigit())):
+    _, categorie, _, dossier_numero = _prestashop()
+    if (structure == "information" or (segments and segments[0] in dossiers_information())
+            or (len(segments) == 2 and segments[0] == dossier_numero and segments[1][:1].isdigit())):
         return "information", "structure"
     chemin = unquote(urlsplit(page["url"]).path)
     if (contexte.get("prestashop") and len(segments) == 1 and not chemin.lower().endswith(".html")
-            and _CATEGORIE_PRESTASHOP.fullmatch(segments[0])):
+            and categorie.fullmatch(segments[0])):
         return "catégorie", "structure"
     if segments:
-        for motif, type_pb in _POWERBOUTIQUE:
+        for motif, type_pb in suffixes_adresse():
             if motif.search(segments[-1]):
                 return type_pb, "structure"
     return INDETERMINEE, ""

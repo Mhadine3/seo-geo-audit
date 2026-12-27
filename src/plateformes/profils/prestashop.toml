@@ -1,0 +1,31 @@
+# PrestaShop : page-product, page-category et page-cms dans la classe de <body>.
+nom = "prestashop"
+boutique = true
+pieges = [
+  "« /modules/ », « /themes/ » et « ps_ » existent aussi ailleurs : seule « var prestashop » reconnaît la plateforme.",
+  "Pas de balise generator.",
+  "Une page « page-manufacturer » (marque) n'a pas de gabarit ici : elle reste décidée par les règles.",
+]
+
+[signatures]
+fichiers = ["var prestashop"]
+generator = ["prestashop"]
+
+[gabarits]
+body = [
+  { classe = "page-product", famille = "produit" },
+  { classe = "page-category", famille = "catégorie" },
+  { classe = "ybc_blog", famille = "éditorial" },
+  { classe = "page-cms", famille = "information" },
+  { classe = "page-index", famille = "information" },
+  { classe = "page-contact", famille = "information" },
+  { classe = "page-sitemap", famille = "information" },
+]
+
+[adresses]
+# Le site est lu « PrestaShop par ses adresses » à partir de 20 adresses /dossier/N-nom.html ;
+# alors une adresse /N-nom, sans autre dossier ni .html, est une catégorie.
+fiche_produit = '/(?:[a-z]{2}(?:[-_][a-z]{2})?/)?[^/]+/\d+-[^/]+\.html'
+categorie = '\d+-[^/.]+'
+seuil_fiches = 20
+dossier_numero_information = "content"

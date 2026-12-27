@@ -383,7 +383,7 @@ class TestFamilles(unittest.TestCase):
                 self.assertEqual(list(cli._lire(contenu).columns), list(apres.columns))
                 self.assertEqual(cli.main(["predire", "--contenu", str(contenu)]), 0)  # predire retire les familles
                 self.assertEqual(list(cli._lire(contenu).columns), list(avant.columns))
-        self.assertEqual(list(apres.columns), [*avant.columns, "famille", "famille_source"])
+        self.assertEqual(list(apres.columns), [*avant.columns, "famille", "famille_source", "plateforme", "gabarit"])
         pd.testing.assert_frame_equal(apres[avant.columns], avant)  # type_de_page et type_* inchangés
         self.assertEqual(list(apres["famille"]), ["information", "éditorial", "information", "produit", "indéterminée", ""])
         self.assertEqual(list(apres["famille_source"]), ["règle", "structure", "règle", "sitemap", "", ""])
