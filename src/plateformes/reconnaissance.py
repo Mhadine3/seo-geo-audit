@@ -17,7 +17,7 @@ import re
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from .profils import INCONNUE, Profil, profils
+from .profils import FAIBLE, FORT, INCONNUE, Profil, profils
 
 PAGES_REPARTIES = 5
 _BODY = re.compile(r"<body\b[^>]*?\bclass\s*=\s*(?:\"([^\"]*)\"|'([^']*)')", re.IGNORECASE | re.DOTALL)
@@ -106,24 +106,27 @@ def plateforme_du_site(archive: ArchiveSite) -> str:
     return reconnaitre(pages)
 
 
-def gabarit(nom_plateforme: str, url: str, html: str | None) -> tuple[str, str]:
-    """(gabarit lu, famille qu'il donne) ; ("", "") si la plateforme est inconnue ou si rien ne s'applique.
+def gabarit(nom_plateforme: str, url: str, html: str | None) -> tuple[str, str, str]:
+    """(gabarit lu, famille qu'il donne, force) ; ("", "", "") si la plateforme est inconnue ou si rien ne s'applique.
 
-    Classe de <body> : la première classe du profil présente sur la page. Oxatis, sans classe : le
-    suffixe de l'adresse (`-c2x`…) ; il est lu même sans HTML archivé."""
+    Un gabarit **fort** dit ce que la page contient (produit, catégorie, article, blog…) ; un gabarit
+    **faible** dit seulement « page écrite à la main » (`page`, `home`…). Si la page porte les deux, le fort
+    est rendu. Classe de <body> : la première classe de la force présente sur la page. Oxatis, sans classe :
+    le suffixe de l'adresse (`-c2x`…), fort ; il est lu même sans HTML archivé."""
     profil = profils().get(nom_plateforme)
     if profil is None:
-        return "", ""
+        return "", "", ""
     if profil.suffixes:
         segment = [s for s in urlsplit(url).path.split("/") if s]
         if segment:
-            for motif, famille in profil.suffixes:
+            for motif, famille, force in profil.suffixes:
                 trouve = motif.search(segment[-1])
                 if trouve:
-                    return trouve.group(0).rsplit("x", 1)[0] + "x", famille
+                    return trouve.group(0).rsplit("x", 1)[0] + "x", famille, force
     if html and profil.classes_body:
         presentes = set(classes_body(html))
-        for classe, famille in profil.classes_body:
-            if classe in presentes:
-                return classe, famille
-    return "", ""
+        for force_voulue in (FORT, FAIBLE):
+            for classe, famille, force in profil.classes_body:
+                if force == force_voulue and classe in presentes:
+                    return classe, famille, force
+    return "", "", ""

@@ -13,13 +13,13 @@ generator = ["prestashop"]
 
 [gabarits]
 body = [
-  { classe = "page-product", famille = "produit" },
-  { classe = "page-category", famille = "catégorie" },
-  { classe = "ybc_blog", famille = "éditorial" },
-  { classe = "page-cms", famille = "information" },
-  { classe = "page-index", famille = "information" },
-  { classe = "page-contact", famille = "information" },
-  { classe = "page-sitemap", famille = "information" },
+  { classe = "page-product", famille = "produit", force = "fort" },
+  { classe = "page-category", famille = "catégorie", force = "fort" },
+  { classe = "ybc_blog", famille = "éditorial", force = "fort" },
+  { classe = "page-cms", famille = "information", force = "faible" },
+  { classe = "page-index", famille = "information", force = "faible" },
+  { classe = "page-contact", famille = "information", force = "fort" },
+  { classe = "page-sitemap", famille = "information", force = "fort" },
 ]
 
 [adresses]

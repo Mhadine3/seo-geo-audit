@@ -11,16 +11,17 @@ fichiers = ["cdn.shopify.com", "Shopify.theme"]
 generator = []
 
 [gabarits]
-# La première classe de cette liste présente sur la page décide.
+# Force : « fort » dit ce que la page contient ; « faible » dit seulement « page écrite à la main ».
+# Le gabarit fort décide en premier, le faible en dernier. Dans chaque force, la première classe présente décide.
 body = [
-  { classe = "template-product", famille = "produit" },
-  { classe = "template-collection", famille = "catégorie" },
-  { classe = "template-article", famille = "éditorial" },
-  { classe = "template-blog", famille = "éditorial" },
-  { classe = "template-page", famille = "information" },
-  { classe = "template-index", famille = "information" },
-  { classe = "template-search", famille = "information" },
-  { classe = "template-cart", famille = "information" },
+  { classe = "template-product", famille = "produit", force = "fort" },
+  { classe = "template-collection", famille = "catégorie", force = "fort" },
+  { classe = "template-article", famille = "éditorial", force = "fort" },
+  { classe = "template-blog", famille = "éditorial", force = "fort" },
+  { classe = "template-page", famille = "information", force = "faible" },
+  { classe = "template-index", famille = "information", force = "faible" },
+  { classe = "template-search", famille = "information", force = "fort" },
+  { classe = "template-cart", famille = "information", force = "fort" },
 ]
 
 [adresses]

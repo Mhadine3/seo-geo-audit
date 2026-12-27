@@ -9,11 +9,11 @@ generator = ["wordpress"]
 
 [gabarits]
 body = [
-  { classe = "single-post", famille = "éditorial" },
-  { classe = "category", famille = "éditorial" },
-  { classe = "blog", famille = "éditorial" },
-  { classe = "home", famille = "information" },
-  { classe = "page", famille = "information" },
+  { classe = "single-post", famille = "éditorial", force = "fort" },
+  { classe = "category", famille = "éditorial", force = "fort" },
+  { classe = "blog", famille = "éditorial", force = "fort" },
+  { classe = "home", famille = "information", force = "faible" },
+  { classe = "page", famille = "information", force = "faible" },
 ]
 
 [sitemaps]

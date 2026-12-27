@@ -12,7 +12,7 @@ generator = ["oxatis"]
 
 [adresses]
 suffixes = [
-  { motif = '-c1200x\d+$', famille = "éditorial" },
-  { motif = '-c102x\d+$', famille = "catégorie" },
-  { motif = '-c2x\d+$', famille = "produit" },
+  { motif = '-c1200x\d+$', famille = "éditorial", force = "fort" },
+  { motif = '-c102x\d+$', famille = "catégorie", force = "fort" },
+  { motif = '-c2x\d+$', famille = "produit", force = "fort" },
 ]

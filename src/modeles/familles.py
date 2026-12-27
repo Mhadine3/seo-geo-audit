@@ -7,11 +7,14 @@ et les colonnes `type_*` ne sont pas modifiés ; deux colonnes s'ajoutent, `fami
 ajoutent quand le HTML archivé est lu.
 
 Plateforme reconnue (profils dans `src/plateformes/`) : le gabarit de la page, lu dans le HTML
-archivé (classe de `<body>`, ou suffixe d'adresse pour Oxatis), décide en premier (source « gabarit »).
-Plateforme inconnue : aucune ligne ne change, l'ordre est celui d'avant les profils.
+archivé (classe de `<body>`, ou suffixe d'adresse pour Oxatis), a une force. Un gabarit **fort** (produit,
+catégorie, article, blog, contact, plan du site, recherche, panier : il dit ce que la page contient) décide
+en premier ; un gabarit **faible** (`page`, `home`, `page-cms`, `page-index`, `template-page`,
+`template-index` : « page écrite à la main ») décide en dernier, juste avant « indéterminée ». Source
+« gabarit » dans les deux cas. Plateforme inconnue : aucune ligne ne change, l'ordre est celui d'avant les profils.
 
 La première ligne qui s'applique décide :
-  0. plateforme reconnue et gabarit connu : la famille du gabarit ;
+  0. plateforme reconnue et gabarit fort : la famille du gabarit ;
   1. `type_source` = sitemap : le type déclaré ;
   2. premier dossier `blog` ou `blogs`, ou sitemap `category-sitemap.xml` : éditorial ;
   3. `type_source` = règle : produit, catégorie, éditorial ; service, autre, accueil : information ;
@@ -20,7 +23,8 @@ La première ligne qui s'applique décide :
   5. site PrestaShop (au moins 20 adresses `/dossier/N-nom.html`) et adresse `/N-nom` sans autre
      dossier ni `.html` : catégorie ;
   6. suffixe PowerBoutique `-c2xN` (produit), `-c102xN` (catégorie), `-c1200xN` (éditorial) ;
-  7. sinon : indéterminée.
+  7. plateforme reconnue et gabarit faible : la famille du gabarit ;
+  8. sinon : indéterminée.
 """
 
 from __future__ import annotations
@@ -30,7 +34,7 @@ from collections.abc import Iterable, Mapping
 from urllib.parse import unquote, urlsplit
 
 from ..plateformes.profils import (
-    INCONNUE, dossiers_editorial, dossiers_information, profils, suffixes_adresse,
+    FAIBLE, FORT, INCONNUE, dossiers_editorial, dossiers_information, profils, suffixes_adresse,
 )
 from .regles import _segments
 from .sitemaps import structure_declaree
@@ -66,9 +70,13 @@ def famille_declaree_par_sitemap(page: Mapping[str, str]) -> str:
 
 def famille(page: Mapping[str, str], contexte: Mapping) -> tuple[str, str]:
     """(famille, source) d'une page analysée : `url`, `type_de_page`, `type_source`, `sitemap_origine`,
-    et `gabarit_famille` (famille que donne le gabarit, quand la plateforme est reconnue)."""
-    if contexte.get("plateforme", INCONNUE) != INCONNUE and page.get("gabarit_famille") in FAMILLES:
-        return page["gabarit_famille"], "gabarit"
+    `gabarit_famille` et `gabarit_force` (ce que donne le gabarit, quand la plateforme est reconnue)."""
+    par_gabarit = (
+        page.get("gabarit_famille") if contexte.get("plateforme", INCONNUE) != INCONNUE
+        and page.get("gabarit_famille") in FAMILLES else ""
+    )
+    if par_gabarit and page.get("gabarit_force") == FORT:
+        return par_gabarit, "gabarit"
     source, type_page = page.get("type_source", ""), page.get("type_de_page", "")
     if source == "sitemap" and type_page in FAMILLES:
         return type_page, "sitemap"
@@ -87,7 +95,9 @@ def famille(page: Mapping[str, str], contexte: Mapping) -> tuple[str, str]:
             and categorie.fullmatch(segments[0])):
         return "catégorie", "structure"
     if segments:
-        for motif, type_pb in suffixes_adresse():
+        for motif, type_pb, _ in suffixes_adresse():
             if motif.search(segments[-1]):
                 return type_pb, "structure"
+    if par_gabarit and page.get("gabarit_force") == FAIBLE:  # en dernier : rien d'autre n'a décidé
+        return par_gabarit, "gabarit"
     return INDETERMINEE, ""

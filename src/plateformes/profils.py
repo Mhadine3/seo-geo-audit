@@ -15,6 +15,7 @@ from pathlib import Path
 
 DOSSIER = Path(__file__).with_name("profils")
 FAMILLES = ("produit", "catégorie", "éditorial", "information")
+FORT, FAIBLE = "fort", "faible"  # force d'un gabarit : ce que la page contient / « page écrite à la main »
 INCONNUE = "inconnue"
 TYPES_SITEMAP = ("type_categorie", "type_produit", "type_editorial", "structure_editorial", "structure_information")
 
@@ -26,8 +27,8 @@ class Profil:
     pieges: tuple[str, ...]
     fichiers: tuple[str, ...]  # signatures : fragments d'adresses de fichiers propres (minuscules)
     generators: tuple[str, ...]  # signatures : fragments du contenu de la balise generator (minuscules)
-    classes_body: tuple[tuple[str, str], ...]  # (classe de <body>, famille) ; la première présente décide
-    suffixes: tuple[tuple[re.Pattern, str], ...]  # (motif du dernier segment d'adresse, famille)
+    classes_body: tuple[tuple[str, str, str], ...]  # (classe de <body>, famille, force) ; dans chaque force, la première présente décide
+    suffixes: tuple[tuple[re.Pattern, str, str], ...]  # (motif du dernier segment d'adresse, famille, force)
     dossiers_information: tuple[str, ...]
     dossiers_editorial: tuple[str, ...]
     sitemaps: dict[str, tuple[str, ...]]
@@ -41,9 +42,13 @@ def _lire(chemin: Path) -> Profil:
     brut = tomllib.loads(chemin.read_text(encoding="utf-8"))
     adresses, sitemaps = brut.get("adresses", {}), brut.get("sitemaps", {})
     signatures = brut.get("signatures", {})
-    classes = tuple((g["classe"], g["famille"]) for g in brut.get("gabarits", {}).get("body", []))
-    suffixes = tuple((re.compile(s["motif"]), s["famille"]) for s in adresses.get("suffixes", []))
-    for _, famille in (*classes, *suffixes):
+    entrees = brut.get("gabarits", {}).get("body", [])
+    for e in (*entrees, *adresses.get("suffixes", [])):
+        if e.get("force") not in (FORT, FAIBLE):  # aucune valeur par défaut : chaque gabarit dit sa force
+            raise ValueError(f"{chemin.name} : force « fort » ou « faible » absente de {e}")
+    classes = tuple((g["classe"], g["famille"], g["force"]) for g in entrees)
+    suffixes = tuple((re.compile(s["motif"]), s["famille"], s["force"]) for s in adresses.get("suffixes", []))
+    for _, famille, _ in (*classes, *suffixes):
         if famille not in FAMILLES:
             raise ValueError(f"{chemin.name} : famille inconnue {famille!r}")
     inconnus = set(sitemaps) - set(TYPES_SITEMAP)
@@ -88,6 +93,6 @@ def dossiers_editorial() -> frozenset[str]:
     return frozenset(_union("dossiers_editorial"))
 
 
-def suffixes_adresse() -> tuple[tuple[re.Pattern, str], ...]:
+def suffixes_adresse() -> tuple[tuple[re.Pattern, str, str], ...]:
     """Les suffixes de tous les profils, le plus long d'abord comme dans le profil (ordre du fichier)."""
     return tuple(s for p in profils().values() for s in p.suffixes)

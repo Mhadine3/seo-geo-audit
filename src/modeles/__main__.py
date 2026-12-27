@@ -274,13 +274,13 @@ def _familles(contenu: Path) -> int:
     for ligne in site.index[analysees]:
         url = site.at[ligne, "url"]
         page = {**site.loc[ligne].to_dict(), "sitemap_origine": origines.get(url, "")}
-        lu, par_gabarit = lire_gabarit(
+        lu, par_gabarit, force = lire_gabarit(
             plateforme, url, archive.html(url) if plateforme != INCONNUE else None)
-        page["gabarit_famille"] = par_gabarit
+        page["gabarit_famille"], page["gabarit_force"] = par_gabarit, force
         nom_famille, source = famille(page, contexte)
         ajouts.loc[ligne] = [nom_famille, source, plateforme, lu]
         declaree = famille_declaree_par_sitemap(page)
-        if source == "gabarit" and declaree and declaree != par_gabarit:  # le gabarit décide ; on le note
+        if source == "gabarit" and force == "fort" and declaree and declaree != par_gabarit:  # le gabarit fort décide ; on le note
             conflits.append([url, plateforme, lu, par_gabarit, declaree])
     pd.DataFrame(conflits, columns=["url", "plateforme", "gabarit", "famille_gabarit", "famille_sitemap"]).to_csv(
         contenu.with_name("conflits_plateforme.csv"), index=False, encoding="utf-8")

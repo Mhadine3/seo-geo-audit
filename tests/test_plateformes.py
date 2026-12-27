@@ -88,14 +88,14 @@ class TestGabarit(unittest.TestCase):
     def test_pieges_connus(self):
         # l'accueil WooCommerce contient des produits mais n'est pas une catégorie : « home » avant « page »
         self.assertEqual(self.lire("woocommerce", "home page page-template-default woocommerce-page"),
-                         ("home", "information"))
+                         ("home", "information", "faible"))
         # « woocommerce-page » seul (compte, panier) ne dit ni produit ni catégorie
-        self.assertEqual(self.lire("woocommerce", "woocommerce-page woocommerce-cart"), ("", ""))
+        self.assertEqual(self.lire("woocommerce", "woocommerce-page woocommerce-cart"), ("", "", ""))
         # une marque PrestaShop n'a pas de gabarit : elle reste aux règles
-        self.assertEqual(self.lire("prestashop", "page-manufacturer"), ("", ""))
+        self.assertEqual(self.lire("prestashop", "page-manufacturer"), ("", "", ""))
         # aucune classe, aucune plateforme, aucun HTML
-        self.assertEqual(gabarit("woocommerce", "https://x.fr/", None), ("", ""))
-        self.assertEqual(gabarit(INCONNUE, "https://x.fr/", html(classe="single-product")), ("", ""))
+        self.assertEqual(gabarit("woocommerce", "https://x.fr/", None), ("", "", ""))
+        self.assertEqual(gabarit(INCONNUE, "https://x.fr/", html(classe="single-product")), ("", "", ""))
         self.assertEqual(classes_body("<html><body>sans classe</body></html>"), ())
         self.assertEqual(classes_body("<BODY\n id='a'\n class='Un  DEUX'>"), ("un", "deux"))
 
@@ -103,7 +103,7 @@ class TestGabarit(unittest.TestCase):
         for fin, attendu in (("-c2x12", "produit"), ("-c102x7", "catégorie"), ("-c1200x3", "éditorial")):
             self.assertEqual(gabarit("oxatis", f"https://x.fr/dossier/mon-nom{fin}", None)[1], attendu)
         self.assertEqual(gabarit("oxatis", "https://x.fr/dossier/mon-nom-c2x12", None)[0], "-c2x")
-        self.assertEqual(gabarit("oxatis", "https://x.fr/dossier/mon-nom", None), ("", ""))
+        self.assertEqual(gabarit("oxatis", "https://x.fr/dossier/mon-nom", None), ("", "", ""))
 
 
 class TestDecision(unittest.TestCase):
@@ -112,13 +112,58 @@ class TestDecision(unittest.TestCase):
                 "sitemap_origine": "", **autres}
 
     def test_le_gabarit_decide_en_premier_quand_la_plateforme_est_reconnue(self):
-        p = self.page(gabarit_famille="catégorie")
+        p = self.page(gabarit_famille="catégorie", gabarit_force="fort")
         self.assertEqual(famille(p, {"prestashop": False, "plateforme": "shopify"}), ("catégorie", "gabarit"))
         # même page, plateforme inconnue : l'ordre d'avant, sans aucun changement
         self.assertEqual(famille(p, {"prestashop": False, "plateforme": INCONNUE}), ("produit", "sitemap"))
         self.assertEqual(famille(p, {"prestashop": False}), ("produit", "sitemap"))
         # plateforme reconnue mais gabarit inconnu : l'ordre d'avant
-        self.assertEqual(famille(self.page(gabarit_famille=""), {"plateforme": "shopify"}), ("produit", "sitemap"))
+        self.assertEqual(famille(self.page(gabarit_famille="", gabarit_force=""), {"plateforme": "shopify"}), ("produit", "sitemap"))
+
+    def test_page_de_selection_la_famille_vient_des_regles_pas_du_gabarit_faible(self):
+        # page statique WooCommerce qui présente des produits : classe « page » seule, aucune classe de catégorie
+        p = self.page(url="https://x.fr/fetedesmeres/", type_de_page="catégorie", type_source="règle",
+                      gabarit_famille="information", gabarit_force="faible")
+        self.assertEqual(famille(p, {"prestashop": False, "plateforme": "woocommerce"}), ("catégorie", "règle"))
+
+    def test_index_de_blog_wordpress_classe_page_seule_vient_du_dossier_blog(self):
+        # comme louiseemoi.com/blog/ : classe « page » seule, le dossier « blog » de l'adresse décide (structure)
+        p = self.page(url="https://x.fr/blog/", type_de_page="autre", type_source="règle",
+                      gabarit_famille="information", gabarit_force="faible")
+        self.assertEqual(famille(p, {"prestashop": False, "plateforme": "woocommerce"}), ("éditorial", "structure"))
+        # et si la page porte la classe forte de blog, elle décide dès le premier rang
+        fort = self.page(url="https://x.fr/journal/", type_de_page="autre", type_source="règle",
+                         gabarit_famille="éditorial", gabarit_force="fort")
+        self.assertEqual(famille(fort, {"prestashop": False, "plateforme": "wordpress"}), ("éditorial", "gabarit"))
+
+    def test_page_que_rien_d_autre_ne_decide_le_gabarit_faible_s_applique_en_dernier(self):
+        p = self.page(url="https://x.fr/livraison/", type_de_page="autre", type_source="modèle",  # ni sitemap ni règle
+                      gabarit_famille="information", gabarit_force="faible")
+        self.assertEqual(famille(p, {"prestashop": False, "plateforme": "woocommerce"}), ("information", "gabarit"))
+        # plateforme inconnue : le gabarit faible n'existe pas, la page reste indéterminée
+        self.assertEqual(famille(p, {"prestashop": False, "plateforme": INCONNUE}), ("indéterminée", ""))
+
+    def test_la_force_de_chaque_gabarit_des_profils(self):
+        faibles = {"page", "home", "page-cms", "page-index", "template-page", "template-index"}
+        for nom, profil in profils().items():
+            for classe, _, force in profil.classes_body:
+                self.assertEqual(force, "faible" if classe in faibles else "fort", (nom, classe))
+        # contact, plan du site, recherche, panier disent ce que la page contient : forts
+        for classe in ("page-contact", "page-sitemap", "template-search", "template-cart"):
+            forces = {f for pr in profils().values() for c, _, f in pr.classes_body if c == classe}
+            self.assertEqual(forces, {"fort"}, classe)
+
+    def test_une_classe_forte_l_emporte_sur_une_classe_faible_de_la_meme_page(self):
+        self.assertEqual(gabarit("woocommerce", "https://x.fr/p", html(classe="page tax-product_cat"))[1:], ("catégorie", "fort"))
+        self.assertEqual(gabarit("prestashop", "https://x.fr/p", html(classe="page-cms page-contact"))[1:], ("information", "fort"))
+
+    def test_un_gabarit_sans_force_est_refuse(self):
+        from src.plateformes import profils as module
+        with tempfile.TemporaryDirectory() as dossier:
+            f = Path(dossier) / "x.toml"
+            f.write_text('nom = "x"\n[gabarits]\nbody = [{ classe = "a", famille = "produit" }]\n', encoding="utf-8")
+            with self.assertRaises(ValueError):
+                module._lire(f)
 
     def test_motifs_deplaces_dans_les_profils_donnent_les_memes_resultats_qu_avant(self):
         ancien_motifs = (
@@ -143,7 +188,7 @@ class TestDecision(unittest.TestCase):
             self.assertEqual(structure_declaree(url), attendu_structure, nom)
         self.assertEqual(dossiers_information(), {"pages", "policies", "search"})
         self.assertEqual(dossiers_editorial(), {"blog", "blogs"})
-        self.assertEqual([f for _, f in suffixes_adresse()], ["éditorial", "catégorie", "produit"])  # le plus long d'abord
+        self.assertEqual([f for _, f, _ in suffixes_adresse()], ["éditorial", "catégorie", "produit"])  # le plus long d'abord
         self.assertTrue(contexte_site([f"https://x.fr/a/{i}-b.html" for i in range(20)])["prestashop"])
         self.assertFalse(contexte_site([f"https://x.fr/a/{i}-b.html" for i in range(19)])["prestashop"])
 
@@ -193,7 +238,8 @@ class TestCommandeFamilles(unittest.TestCase):
             self.assertEqual(list(r["plateforme"]), ["woocommerce"] * 6)
             self.assertEqual(list(r["gabarit"]), ["home", "post-type-archive-product", "single-product", "tax-product_cat", "page", "single-post"])
             self.assertEqual(list(r["famille"]), ["information", "catégorie", "produit", "catégorie", "information", "éditorial"])
-            self.assertEqual(set(r["famille_source"]), {"gabarit"})
+            # l'accueil et « à propos » (classes faibles) sont décidés par les règles, avant le gabarit faible
+            self.assertEqual(list(r["famille_source"]), ["règle", "gabarit", "gabarit", "gabarit", "règle", "gabarit"])
             conflits = pd.read_csv(racine / "conflits_plateforme.csv")
             self.assertEqual(list(conflits.columns), ["url", "plateforme", "gabarit", "famille_gabarit", "famille_sitemap"])
             self.assertEqual(conflits.to_dict("records"), [{
