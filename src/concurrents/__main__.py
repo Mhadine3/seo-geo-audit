@@ -45,7 +45,7 @@ from ..collecte.pages import (
 )
 from ..extraction import __main__ as etape_3
 from ..modeles import __main__ as etape_4
-from .plateformes import charger, famille
+from .sites_exclus import charger, famille
 
 CERCLES = ("niche", "généraliste")
 CLIENT = "site client"
