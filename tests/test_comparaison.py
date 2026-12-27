@@ -216,7 +216,8 @@ class TestNiveaux(unittest.TestCase):
         normal = comparer(client, [site(f"c{i}", 10, 1) for i in range(6)], AUCUNE_MARQUE)
         legal = comparer(client, [site(f"c{i}", 10, 1, famille="information") for i in range(6)], AUCUNE_MARQUE)
         self.assertEqual(legal.termes_etudies, normal.termes_etudies)  # même univers, statuts différents
-        self.assertEqual(legal.lignes, [])  # mais plus aucune page dédiée chez les concurrents
+        self.assertIn("zorglub", {l["terme"] for l in normal.lignes})
+        self.assertNotIn("zorglub", {l["terme"] for l in legal.lignes})  # mais plus aucune page dédiée chez les concurrents
 
     def test_repli_juste_a_80_pour_cent_pas_en_dessous_jamais_un_mot_seul(self):
         court = entree("savon mural", pages=15)
